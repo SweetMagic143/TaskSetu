@@ -1,4 +1,4 @@
-// TaskSetu v2 – Official Task Manager (Firebase PWA)
+// TaskSetu v3 – Official Task Manager (Firebase PWA)
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
   getAuth, onAuthStateChanged, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword,
@@ -41,7 +41,7 @@ const latin = s => (s ?? '').toString().replace(/[–—]/g, '-').replace(/[^\x2
 
 /* ============ state ============ */
 const S = {
-  user: null, me: null, authReady: false, profileLoaded: false, tasks: [], groups: [], notes: [], users: {}, pending: new Set(),
+  user: null, me: null, authReady: false, profileLoaded: false, tasks: [], groups: [], announcements: [], notes: [], users: {}, pending: new Set(),
   unsub: [], firstNotes: true, authView: 'login', deferredPrompt: null, tmpPhoto: null, tmpGroupPhoto: null, results: null,
   pushOn: false, pushSupported: false, reviewMode: null,
   rf: { scope: 'all', member: '', status: '', role: '', from: '', to: '' }, gf: {}
@@ -66,7 +66,7 @@ function boot() {
   if (r[0] === 'join' && r[1]) localStorage.setItem('ts_join', r[1].toUpperCase());
   onAuthStateChanged(auth, u => {
     S.unsub.forEach(f => f()); S.unsub = [];
-    Object.assign(S, { user: u, me: null, authReady: true, profileLoaded: false, tasks: [], groups: [], notes: [], firstNotes: true });
+    Object.assign(S, { user: u, me: null, authReady: true, profileLoaded: false, tasks: [], groups: [], announcements: [], notes: [], firstNotes: true });
     if (!u) return render();
     S.unsub.push(onSnapshot(doc(db, 'users', u.uid), d => {
       const wasNew = !S.me;
@@ -78,6 +78,9 @@ function boot() {
     }, err));
     S.unsub.push(onSnapshot(query(collection(db, 'groups'), where('members', 'array-contains', u.uid)), s => {
       S.groups = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name)); refresh();
+    }, err));
+    S.unsub.push(onSnapshot(query(collection(db, 'announcements'), where('viewers', 'array-contains', u.uid)), snap => {
+      S.announcements = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>b.at-a.at); refresh();
     }, err));
     S.unsub.push(onSnapshot(query(collection(db, 'tasks'), where('viewers', 'array-contains', u.uid)), s => {
       S.tasks = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)); refresh();
@@ -139,6 +142,12 @@ async function ensureUsers(ids) {
   refresh();
 }
 
+function openPhoto(src) {
+ const overlay=document.createElement('div'); overlay.id='photoOverlay';
+ overlay.style.cssText='position:fixed;inset:0;background:#000e;z-index:100;display:flex;align-items:center;justify-content:center;padding:18px';
+ const img=document.createElement('img');img.alt='Full-size picture';img.src=src;img.style.cssText='max-width:100%;max-height:90vh;object-fit:contain;border-radius:8px';
+ overlay.appendChild(img);overlay.onclick=()=>overlay.remove();document.body.appendChild(overlay);
+}
 function render() {
   if (!configured) return;
   if (!S.authReady) { app.innerHTML = `<div class="center"><img src="icons/icon-192.png" width="96"><div class="spin"></div></div>`; return; }
@@ -148,7 +157,7 @@ function render() {
   const pj = localStorage.getItem('ts_join');
   if (pj) { localStorage.removeItem('ts_join'); go('join/' + pj); return; }
   const [v, a, b] = route();
-  const V = { home, list, task, assign, group, groupedit, newgroup, join, search, reports, profile: () => profileView(false), notes };
+  const V = { home, list, task, assign, group, groupedit, newgroup, join, search, reports, member, announcement, announcements, profile: () => profileView(false), notes };
   const view = V[v] ? v : 'home';
   app.innerHTML = header() + `<main>${V[view](a, b)}</main>` + nav(view);
   ensureUsers([...S.tasks.flatMap(t => [t.by, t.to]), ...S.groups.flatMap(g => g.members), ...S.notes.map(n => n.from)]);
@@ -230,6 +239,7 @@ function home() {
     <div class="tile t-done" onclick="App.go('list/completed')"><div class="ic">✅</div><div><b>${count('completed')}</b><span>Completed</span></div></div></div>
   ${od ? `<div class="banner" style="cursor:pointer;background:#fdf0ef;border-color:#efb1ac;color:#8c1d1d" onclick="App.go('list/overdue')">⚠️ <b>${od}</b> task(s) overdue – tap to view</div>` : ''}
   <div class="quick"><button class="b" onclick="App.go('search')">📝 Assign Task</button><button class="b o" onclick="App.go('assign/${me()}')">🙋 Self Task</button><button class="b o" onclick="App.go('newgroup')">👥 New Group</button></div>
+  <div class="tile t-rev" style="margin-top:10px" onclick="App.go('announcements')"><div class="ic">📢</div><div><b>${S.announcements.length}</b><span>Announcements</span></div></div>
   <h3>My Groups (${S.groups.length})</h3>
   <div class="tiles g3">${S.groups.map(g => {
     const open = S.tasks.filter(t => t.groupId === g.id && t.status !== 'Completed').length;
@@ -308,9 +318,10 @@ function newgroup() {
   <label>Group name <span class="req">*</span></label><input id="gn" maxlength="60" placeholder="e.g. Anantapur Project Team">
   <button class="b full" id="gb" onclick="App.mkGroup()">Create Group</button></div>`;
 }
+const isAdmin = g => !!g && (g.admin === me() || (g.admins || []).includes(me()));
 function groupedit(id) {
   const g = S.groups.find(x => x.id === id);
-  if (!g || g.admin !== me()) return back() + '<div class="empty">Only the group admin can edit.</div>';
+  if (!isAdmin(g)) return back() + '<div class="empty">Only the group admin can edit.</div>';
   return back() + `<div class="card"><h2>✏️ Edit Group</h2>
   <div style="text-align:center"><img id="gprev" class="av big" src="${gpic(S.tmpGroupPhoto || g.photo)}"></div>
   <label>Group picture</label><input type="file" accept="image/*" onchange="App.previewPic(this,'gprev')">
@@ -322,7 +333,7 @@ const joinLink = id => location.origin + location.pathname + '#/join/' + id;
 function group(id) {
   const g = S.groups.find(x => x.id === id);
   if (!g) return back() + `<div class="empty">You are not a member of this group.<br><button class="b" onclick="App.go('join/${esc(id)}')">Join group ${esc(id)}</button></div>`;
-  const adm = g.admin === me();
+  const adm = isAdmin(g);
   const gf = S.gf[id] || (S.gf[id] = { member: '', status: 'open' });
   let gt = S.tasks.filter(t => t.groupId === id);
   const c = st => gt.filter(t => st === 'open' ? (t.status === 'Pending' || t.status === 'Redo') : t.status === st).length;
@@ -331,19 +342,21 @@ function group(id) {
   else if (gf.status) shown = shown.filter(t => t.status === gf.status);
   shown = sortTasks(shown);
   const chip = (k, l) => `<span class="chip ${gf.status === k ? 'on' : ''}" onclick="App.gfilter('${id}','status','${k}')">${l}</span>`;
-  return back() + `<div class="card row"><img class="av big" src="${gpic(g.photo)}" style="border-color:#e7eefb"><div class="f"><h2 style="margin:0">${esc(g.name)}</h2>
+  return back() + `<div class="card row"><img class="av big" src="${gpic(g.photo)}" style="border-color:#e7eefb;cursor:pointer" onclick="App.photo('${gpic(g.photo)}')"><div class="f"><h2 style="margin:0">${esc(g.name)}</h2>
   <div class="muted" style="line-height:1.6">Group ID: <b>${g.id}</b> <button class="link" style="padding:0" onclick="App.copy('${g.id}')">Copy</button><br>Admin: ${esc(uname(g.admin))} · ${g.members.length} members</div>
   ${adm ? `<button class="b s sm" style="margin-top:6px" onclick="App.go('groupedit/${g.id}')">✏️ Edit group</button>` : `<button class="link" style="color:#c62828;padding:4px 0" onclick="App.leaveGroup('${g.id}')">Leave group</button>`}</div></div>
-  <div class="card"><b>Invite members</b><div class="muted">Share the Group ID or join link.</div>
-  <button class="b w sm" onclick="App.shareWA('${g.id}')">WhatsApp</button> <button class="b sm" onclick="App.share('${g.id}')">Share / Copy Link</button>
-  ${adm ? `<label>Add member directly (User ID / mobile / email)</label><div class="row"><input id="addm" class="f" placeholder="e.g. U7K3M9PQ or 98xxxxxxxx"><button class="b sm" onclick="App.addMember('${g.id}')">Add</button></div>` : ''}</div>
+  <details class="card" style="padding:10px 14px"><summary style="cursor:pointer;font-weight:650;color:#0b3d91">🔗 Invite / Add Members</summary>
+  <p class="muted">Share group ID or invite link.</p><button class="b w sm" onclick="App.shareWA('${g.id}')">WhatsApp</button> <button class="b sm" onclick="App.share('${g.id}')">Copy / Share</button>
+  ${adm ? `<label>Add by User ID, mobile or email</label><div class="row"><input id="addm" class="f" placeholder="User ID / mobile / email"><button class="b sm" onclick="App.addMember('${g.id}')">Add</button></div>` : ''}</details>
   <div class="tiles g3">
    <div class="tile mini t-pend" onclick="App.gfilter('${id}','status','open')"><b>${c('open')}</b><span>Open</span></div>
    <div class="tile mini t-rev" onclick="App.gfilter('${id}','status','Submitted')"><b>${c('Submitted')}</b><span>Under Review</span></div>
    <div class="tile mini t-done" onclick="App.gfilter('${id}','status','Completed')"><b>${c('Completed')}</b><span>Completed</span></div></div>
   <h3>Members – tap Assign to give a task</h3>
-  ${g.members.map(m => `<div class="card row" style="padding:10px 12px"><img class="av sm" src="${pic(S.users[m]?.photo)}"><div class="f"><b>${m === me() ? 'You' : esc(uname(m))}</b> ${m === g.admin ? '<span class="badge st-Admin">Admin</span>' : ''}<div class="muted">${esc(S.users[m]?.shortId || '')}</div></div>
-   <button class="b sm" onclick="App.go('assign/${m}/${g.id}')">${m === me() ? 'Self task' : 'Assign'}</button>${adm && m !== me() ? ` <button class="b s sm" title="Remove" onclick="App.removeMember('${g.id}','${m}')">✕</button>` : ''}</div>`).join('')}
+  ${g.members.map(m => `<div class="card row" style="padding:10px 12px"><img class="av sm" style="cursor:pointer" src="${pic(S.users[m]?.photo)}" onclick="App.go('member/${m}')"><div class="f" style="cursor:pointer" onclick="App.go('member/${m}')"><b>${m === me() ? 'You' : esc(uname(m))}</b> ${(m === g.admin || (g.admins || []).includes(m)) ? '<span class="badge st-Admin">Admin</span>' : ''}<div class="muted">${esc(S.users[m]?.shortId || '')}</div></div>
+   <button class="b sm" onclick="App.go('assign/${m}/${g.id}')">${m === me() ? 'Self' : 'Assign'}</button>${adm && m !== g.admin ? `<button class="b s sm" onclick="App.toggleAdmin('${g.id}','${m}')">${(g.admins || []).includes(m) ? '−Admin' : '+Admin'}</button>` : ''}${adm && m !== me() ? ` <button class="b s sm" onclick="App.removeMember('${g.id}','${m}')">✕</button>` : ''}</div>`).join('')}
+  <div class="row"><h3 class="f">📢 Announcements</h3>${adm ? `<button class="b sm" onclick="App.go('announcement/${g.id}')">+ New</button>` : ''}</div>
+  ${S.announcements.filter(a => a.groupId === g.id).map(a => `<div class="card" style="border-left:4px solid #1857c4"><b>${esc(a.title)}</b><div style="white-space:pre-wrap;font-size:14px;margin-top:6px">${esc(a.body)}</div><div class="muted">${a.target ? 'Target: '+fmtD(a.target)+' · ' : ''}${fmt(a.at)}</div></div>`).join('') || '<p class="muted">No announcements</p>'}
   <div class="row"><h3 class="f">Group Tasks (${shown.length})</h3>${shown.length ? `<button class="b s sm" onclick="App.groupExport('${g.id}')">⬇ Export</button>` : ''}</div>
   ${adm ? `<select onchange="App.gfilter('${id}','member',this.value)"><option value="">👥 All members</option>${g.members.map(m => `<option value="${m}" ${gf.member === m ? 'selected' : ''}>${esc(m === me() ? 'You' : uname(m))}</option>`).join('')}</select>` : '<p class="muted">You see tasks you assigned or received. Admin sees all group tasks.</p>'}
   <div class="sel" style="margin:8px 0">${chip('open', 'Open')}${chip('Submitted', 'Under Review')}${chip('Completed', 'Completed')}${chip('', 'All')}</div>
@@ -356,6 +369,18 @@ function join(code) {
   <p class="muted">Ask the group admin for the Group ID or join link.</p></div>`;
 }
 
+/* ============ Member profiles and announcements ============ */
+function member(id) {
+ const u=S.users[id]; if(!u) {ensureUsers([id]); return back()+'<div class="empty">Profile loading…</div>';}
+ return back()+`<div class="card" style="text-align:center"><img class="av big" style="width:116px;height:116px;cursor:pointer" src="${pic(u.photo)}" onclick="App.photo('${pic(u.photo)}')"><h2>${esc(u.name)}</h2><p class="muted">${esc(u.designation || '')}<br>User ID: ${esc(u.shortId || '')}</p><button class="b" onclick="App.go('assign/${id}')">Assign Task</button></div>`;
+}
+function announcement(id) {
+ const g=S.groups.find(x=>x.id===id); if(!isAdmin(g)) return back()+'<p>Admin only</p>';
+ return back()+`<div class="card"><h2>📢 New Announcement</h2><label>Title *</label><input id="an-title" maxlength="120"><label>Notice *</label><textarea id="an-body"></textarea><label>Target date (optional)</label><input id="an-date" type="date"><button class="b full" id="an-save" onclick="App.postAnnouncement('${id}')">Publish to Group</button></div>`;
+}
+function announcements() {
+ return back()+`<h3>📢 Announcements</h3>${S.announcements.map(a=>`<div class="card"><b>${esc(a.title)}</b><p style="white-space:pre-wrap">${esc(a.body)}</p><div class="muted">${esc(a.groupName)} · ${a.target ? 'Target: '+fmtD(a.target)+' · ':''}${fmt(a.at)}</div></div>`).join('') || '<div class="empty">No announcements</div>'}`;
+}
 /* ============ search / assign anyone ============ */
 function search() {
   const r = S.results;
@@ -379,7 +404,7 @@ async function findUsers(q) {
 
 /* ============ reports & export ============ */
 function reportTasks() {
-  const f = S.rf; let l = S.tasks.slice();
+  const f = S.rf; let l = S.tasks.filter(t => t.by === me() || t.to === me() || (t.groupId && isAdmin(S.groups.find(g => g.id === t.groupId))));
   if (f.scope === 'personal') l = l.filter(t => !t.groupId);
   else if (f.scope !== 'all') l = l.filter(t => t.groupId === f.scope);
   if (f.member) l = l.filter(t => t.to === f.member || t.by === f.member);
@@ -396,7 +421,7 @@ function reports() {
   preloadExport();
   const f = S.rf, l = reportTasks();
   const g = S.groups.find(x => x.id === f.scope);
-  const memberIds = g ? (g.admin === me() ? g.members : [...new Set(S.tasks.filter(t => t.groupId === g.id).flatMap(t => [t.by, t.to]))])
+  const memberIds = g ? (isAdmin(g) ? g.members : [...new Set(S.tasks.filter(t => t.groupId === g.id).flatMap(t => [t.by, t.to]))])
     : [...new Set(S.tasks.flatMap(t => [t.by, t.to]))];
   const opt = (v, l2, cur) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${esc(l2)}</option>`;
   const c = st => l.filter(t => t.status === st).length;
@@ -408,7 +433,7 @@ function reports() {
    <div><label>Type</label><select onchange="App.rfilter('role',this.value)">${opt('', 'All', f.role)}${opt('toMe', 'Assigned to me', f.role)}${opt('byMe', 'Assigned by me', f.role)}${opt('self', 'Self tasks', f.role)}</select></div>
    <div><label>Created from</label><input type="date" value="${f.from}" onchange="App.rfilter('from',this.value)"></div>
    <div><label>Created to</label><input type="date" value="${f.to}" onchange="App.rfilter('to',this.value)"></div></div>
-  ${g && g.admin !== me() ? '<p class="muted">Only the group admin sees every member’s tasks.</p>' : ''}
+  ${g && !isAdmin(g) ? '<p class="muted">Only the group admin sees every member’s tasks.</p>' : ''}
   <div class="sumrow"><span class="badge st-Self">Total ${l.length}</span><span class="badge st-Pending">Pending ${c('Pending') + c('Redo')}</span><span class="badge st-Submitted">Review ${c('Submitted')}</span><span class="badge st-Completed">Done ${c('Completed')}</span><span class="badge st-Overdue">Overdue ${l.filter(isOverdue).length}</span></div>
   <div class="grid2" style="margin-top:6px"><button class="b ok" onclick="App.exportX('xlsx')" ${l.length ? '' : 'disabled'}>⬇ Excel</button><button class="b no" onclick="App.exportX('pdf')" ${l.length ? '' : 'disabled'}>⬇ PDF</button></div>
   <button class="link" onclick="App.rreset()">Clear filters</button></div>
@@ -549,6 +574,26 @@ const validEmail = e => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
 /* ============ actions ============ */
 window.App = {
   go,
+  photo(src) { openPhoto(src); },
+  async toggleAdmin(gid, id) {
+    const g=S.groups.find(x=>x.id===gid); if(!isAdmin(g)) return toast('Admin only');
+    if(id===g.admin) return toast('Original group owner cannot be removed');
+    const has=(g.admins||[]).includes(id);
+    if(!confirm(has?'Remove admin rights?':'Make this member an admin?')) return;
+    try { await updateDoc(doc(db,'groups',gid),{admins:has?arrayRemove(id):arrayUnion(id)});toast('Admin role updated'); }
+    catch(e){err(e)}
+  },
+  async postAnnouncement(gid) {
+    const g=S.groups.find(x=>x.id===gid), title=$('#an-title').value.trim(), body=$('#an-body').value.trim(), target=$('#an-date').value;
+    if(!title||!body) return toast('Enter title and notice');
+    if(!isAdmin(g)) return toast('Admin only');
+    busy('an-save',true);
+    try {
+      await addDoc(collection(db,'announcements'),{groupId:gid,groupName:g.name,title,body,target,by:me(),viewers:g.members,at:Date.now()});
+      await Promise.all(g.members.filter(id=>id!==me()).map(id=>notify(id,`Announcement: ${title}`,{groupId:gid})));
+      toast('Announcement published');go('group/'+gid);
+    } catch(e){busy('an-save',false);err(e)}
+  },
   authView(v) { S.authView = v; render(); },
   togglePw(id, b) { const i = $('#' + id); i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? 'Show' : 'Hide'; },
   async login() {
@@ -607,7 +652,7 @@ window.App = {
     busy('gb', true);
     try {
       const id = await uniqueId('groups', 'G', 6);
-      await setDoc(doc(db, 'groups', id), { name, photo: S.tmpGroupPhoto || '', admin: me(), members: [me()], createdAt: Date.now() });
+      await setDoc(doc(db, 'groups', id), { name, photo: S.tmpGroupPhoto || '', admin: me(), admins: [], members: [me()], createdAt: Date.now() });
       S.tmpGroupPhoto = null; toast('Group created: ' + id); go('group/' + id);
     } catch (e) { busy('gb', false); err(e); }
   },
@@ -649,7 +694,7 @@ window.App = {
   },
   async removeMember(gid, m) {
     if (!confirm('Remove ' + uname(m) + ' from group?')) return;
-    try { await updateDoc(doc(db, 'groups', gid), { members: arrayRemove(m) }); toast('Removed'); } catch (e) { err(e); }
+    try { const g=S.groups.find(x=>x.id===gid); await updateDoc(doc(db, 'groups', gid), { members: arrayRemove(m), ...(g?.admins?.includes(m) ? { admins: arrayRemove(m) } : {}) }); toast('Removed'); } catch (e) { err(e); }
   },
   async join() {
     const id = $('#jg').value.trim().toUpperCase(); if (!id) return toast('Enter Group ID');
@@ -681,7 +726,7 @@ window.App = {
       const now = Date.now();
       const ref = await addDoc(collection(db, 'tasks'), {
         title, details, target, by: me(), to, groupId: g ? g.id : '', groupName: g ? g.name : '', status: 'Pending',
-        viewers: [...new Set([me(), to, ...(g ? [g.admin] : [])])],
+        viewers: [...new Set([me(), to, ...(g ? [g.admin, ...(g.admins || [])] : [])])],
         history: [{ by: me(), at: now, msg: (self ? 'Self task created' : 'Task assigned') + (target ? '. Target date: ' + fmtD(target) : ''), files: [] }],
         createdAt: now, updatedAt: now
       });

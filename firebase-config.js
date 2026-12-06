@@ -13,5 +13,5 @@ export const appSettings = {
   vapidKey: "PASTE_WEB_PUSH_KEY_PAIR_HERE",
   // Optional: restrict sign-up to official domains, e.g. ["hpcl.in"]. Empty = allow all.
   allowedEmailDomains: [],
-  appVersion: "2.0.0"
+  appVersion: "3.0.0"
 };

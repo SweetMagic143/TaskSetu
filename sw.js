@@ -1,5 +1,5 @@
 // TaskSetu service worker: offline cache + push notifications
-const CACHE = 'tasksetu-v2.0.0';
+const CACHE = 'tasksetu-v3.0.0';
 const ASSETS = ['./', './index.html', './app.js', './style.css', './firebase-config.js', './manifest.json',
   './icons/icon-192.png', './icons/icon-512.png', './icons/mark.png', './icons/favicon.png'];
 
@@ -25,7 +25,11 @@ self.addEventListener('push', e => {
     body: d.body || 'You have a new update', icon: 'icons/icon-192.png', badge: 'icons/icon-192.png',
     tag: d.tag || undefined, renotify: !!d.tag, vibrate: [200, 100, 200], data: { url: d.url || './#/notes' }
   };
-  e.waitUntil(self.registration.showNotification(title, opts));
+  e.waitUntil(Promise.all([
+    self.registration.showNotification(title, opts),
+    (d.unreadCount !== undefined && self.registration.setAppBadge)
+      ? self.registration.setAppBadge(Number(d.unreadCount)) : Promise.resolve()
+  ]));
 });
 
 self.addEventListener('notificationclick', e => {
