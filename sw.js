@@ -1,5 +1,5 @@
-// TaskSetu service worker: offline cache + push notifications
-const CACHE = 'tasksetu-v3.0.0';
+// TaskSetu v3.1 service worker: offline cache + push notifications + app badge
+const CACHE = 'tasksetu-v3.1.0';
 const ASSETS = ['./', './index.html', './app.js', './style.css', './firebase-config.js', './manifest.json',
   './icons/icon-192.png', './icons/icon-512.png', './icons/mark.png', './icons/favicon.png'];
 
@@ -15,28 +15,31 @@ self.addEventListener('fetch', e => {
     .catch(() => caches.match(e.request).then(r => r || caches.match('./index.html'))));
 });
 
-// Push from Firebase Cloud Messaging (data message sent by Cloud Function)
+// Push from Firebase Cloud Messaging (data message sent by the Cloudflare Worker)
 self.addEventListener('push', e => {
   let p = {};
   try { p = e.data ? e.data.json() : {}; } catch (x) { p = { data: { body: e.data && e.data.text() } }; }
   const d = p.data || p.notification || p;
   const title = d.title || 'TaskSetu';
   const opts = {
-    body: d.body || 'You have a new update', icon: 'icons/icon-192.png', badge: 'icons/icon-192.png',
-    tag: d.tag || undefined, renotify: !!d.tag, vibrate: [200, 100, 200], data: { url: d.url || './#/notes' }
+    body: d.body || 'You have a new update',
+    icon: 'icons/icon-192.png', badge: 'icons/icon-192.png',
+    tag: d.tag || undefined, renotify: !!d.tag,
+    data: { url: d.url || './#/notes' }
   };
-  e.waitUntil(Promise.all([
-    self.registration.showNotification(title, opts),
-    (d.unreadCount !== undefined && self.registration.setAppBadge)
-      ? self.registration.setAppBadge(Number(d.unreadCount)) : Promise.resolve()
-  ]));
+  const jobs = [self.registration.showNotification(title, opts)];
+  // Badging API lives on navigator inside the service worker (NOT on registration)
+  const n = Number(d.unreadCount);
+  if (self.navigator && 'setAppBadge' in self.navigator && Number.isFinite(n))
+    jobs.push((n > 0 ? self.navigator.setAppBadge(n) : self.navigator.clearAppBadge()).catch(() => { }));
+  e.waitUntil(Promise.all(jobs));
 });
 
 self.addEventListener('notificationclick', e => {
   e.notification.close();
   const url = new URL((e.notification.data && e.notification.data.url) || './', self.registration.scope).href;
   e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(cs => {
-    for (const c of cs) { if ('focus' in c) { c.navigate ? c.navigate(url).catch(() => { }) : null; return c.focus(); } }
+    for (const c of cs) { if ('focus' in c) { if (c.navigate) c.navigate(url).catch(() => { }); return c.focus(); } }
     return self.clients.openWindow(url);
   }));
 });
