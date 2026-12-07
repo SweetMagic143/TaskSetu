@@ -10,7 +10,7 @@ export const firebaseConfig = {
 
 export const appSettings = {
   // Firebase Console > Project settings > Cloud Messaging > Web Push certificates > "Key pair"
-  vapidKey: "PASTE_WEB_PUSH_KEY_PAIR_HERE",
+  vapidKey: "BFXam2ofjBSjM4I5dZbIpwtXlbYvrZveo83S2H-Z3xOrIFXK765LzwHgATwdLwOMpKB5MX4Y8tGdKdtZyEY0Psg",
   // Optional: restrict sign-up to official domains, e.g. ["hpcl.in"]. Empty = allow all.
   allowedEmailDomains: [],
   appVersion: "3.0.0"
