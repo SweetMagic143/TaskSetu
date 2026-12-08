@@ -1,5 +1,5 @@
-// TaskSetu v3.1 service worker: offline cache + push notifications + app badge
-const CACHE = 'tasksetu-v3.1.0';
+// TaskSetu v3.2 service worker: offline cache + push notifications + app badge
+const CACHE = 'tasksetu-v3.2.0';
 const ASSETS = ['./', './index.html', './app.js', './style.css', './firebase-config.js', './manifest.json',
   './icons/icon-192.png', './icons/icon-512.png', './icons/mark.png', './icons/favicon.png'];
 
@@ -28,7 +28,6 @@ self.addEventListener('push', e => {
     data: { url: d.url || './#/notes' }
   };
   const jobs = [self.registration.showNotification(title, opts)];
-  // Badging API lives on navigator inside the service worker (NOT on registration)
   const n = Number(d.unreadCount);
   if (self.navigator && 'setAppBadge' in self.navigator && Number.isFinite(n))
     jobs.push((n > 0 ? self.navigator.setAppBadge(n) : self.navigator.clearAppBadge()).catch(() => { }));

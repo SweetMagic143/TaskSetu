@@ -1,4 +1,4 @@
-// TaskSetu v3.1 – Official Task Manager (Firebase PWA)
+// TaskSetu v3.2 – Official Task Manager (Firebase PWA)
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
   getAuth, onAuthStateChanged, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword,
@@ -12,6 +12,7 @@ import { getMessaging, getToken, isSupported } from "https://www.gstatic.com/fir
 import { firebaseConfig, appSettings } from "./firebase-config.js";
 
 /* ============ helpers ============ */
+const APP_VERSION = '3.2.0';
 const $ = s => document.querySelector(s);
 const app = $('#app');
 const esc = s => (s ?? '').toString().replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -240,6 +241,12 @@ const F = {
 };
 const count = k => S.tasks.filter(F[k][0]).length;
 const isOverdue = t => !!t.target && t.status !== 'Completed' && t.target < todayStr();
+const ago = ms => { if (!ms) return ''; const m = Math.round((Date.now() - ms) / 60000); if (m < 1) return 'just now'; if (m < 60) return m + ' min ago'; const h = Math.round(m / 60); if (h < 24) return h + ' h ago'; return fmtDms(ms); };
+const REMIND_GAP = 30 * 60 * 1000;
+const canRemind = t => t.by === me() && !isSelf(t) && (t.status === 'Pending' || t.status === 'Redo');
+const annExp = a => a.expiresOn ?? a.target ?? '';
+const annActive = a => !a.cancelled && (!annExp(a) || annExp(a) >= todayStr());
+const adminGroups = () => S.groups.filter(isAdmin);
 const sortTasks = l => l.slice().sort((a, b) => {
   const ca = a.status === 'Completed', cb = b.status === 'Completed';
   if (ca !== cb) return ca ? 1 : -1;
@@ -260,41 +267,48 @@ function home() {
     <div class="tile t-done" onclick="App.go('list/completed')"><div class="ic">✅</div><div><b>${count('completed')}</b><span>Completed</span></div></div></div>
   ${od ? `<div class="banner" style="cursor:pointer;background:#fdf0ef;border-color:#efb1ac;color:#8c1d1d" onclick="App.go('list/overdue')">⚠️ <b>${od}</b> task(s) overdue – tap to view</div>` : ''}
   <div class="quick"><button class="b" onclick="App.go('search')">📝 Assign Task</button><button class="b o" onclick="App.go('assign/${me()}')">🙋 Self Task</button><button class="b o" onclick="App.go('newgroup')">👥 New Group</button></div>
-  <div class="tile t-rev" style="margin-top:10px" onclick="App.go('announcements')"><div class="ic">📢</div><div><b>${S.announcements.length}</b><span>Announcements</span></div></div>
+  ${(() => { const act = S.announcements.filter(annActive); return `<div class="tile t-ann" style="margin-top:10px" onclick="App.go('announcements')"><div class="ic">📢</div><div style="min-width:0;flex:1"><b>${act.length}</b><span>Announcements</span>${act[0] ? `<div class="latest">${esc(act[0].title)}</div>` : ''}</div></div>`; })()}
   <h3>My Groups (${S.groups.length})</h3>
   <div class="tiles g3">${S.groups.map(g => {
     const open = S.tasks.filter(t => t.groupId === g.id && t.status !== 'Completed').length;
     return `<div class="gt" onclick="App.go('group/${g.id}')"><img src="${gpic(g.photo)}" alt=""><b>${esc(g.name)}</b><small>${g.members.length} members${open ? ' · ' + open + ' open' : ''}</small></div>`;
   }).join('')}<div class="gt add" onclick="App.go('newgroup')">＋<small>New Group</small></div></div>`;
 }
-function taskCard(t) {
-  const self = isSelf(t);
+function taskCard(t, opt = {}) {
+  const self = isSelf(t), mine = t.by === me();
+  const who = self ? '<span class="badge st-Self">Self task</span>'
+    : mine ? `Assigned to: <b>${esc(uname(t.to))}</b>` : `Assigned by: <b>${esc(uname(t.by))}</b>`;
+  const remind = opt.remind && canRemind(t)
+    ? `<div class="cardact"><span class="muted">${t.remindedAt ? '🔔 Reminded ' + ago(t.remindedAt) : ''}</span><button class="b o sm" onclick="event.stopPropagation();App.remind('${t.id}')">🔔 Remind</button></div>` : '';
   return `<div class="card tc ${t.status}" onclick="App.go('task/${t.id}')">
   <div class="row"><div class="tt f">${esc(t.title)}</div><span class="badge st-${t.status}">${STATUS[t.status]}</span></div>
-  <div class="meta">${self ? '<span class="badge st-Self">Self task</span>' : `👤 ${esc(uname(t.by))} → <b>${esc(uname(t.to))}</b>`}<br>
-  🎯 ${t.target ? 'Target: ' + fmtD(t.target) : 'No target date'} ${isOverdue(t) ? '<span class="badge st-Overdue">Overdue</span>' : ''}${t.groupName ? ' · 👥 ' + esc(t.groupName) : ''}</div></div>`;
+  <div class="meta">${who}${t.target ? `<br>Target date: <b>${fmtD(t.target)}</b>${isOverdue(t) ? ' <span class="badge st-Overdue">Overdue</span>' : ''}` : ''}${t.groupName ? `<br>Group: ${esc(t.groupName)}` : ''}</div>${remind}</div>`;
 }
 function list(k) {
   const f = F[k] || F.pending, l = sortTasks(S.tasks.filter(f[0]));
   return back() + `<div class="row"><h3 class="f">${f[1]} (${l.length})</h3>${l.length ? `<button class="b s sm" onclick="App.quickExport('${k}','xlsx')">⬇ Excel</button> <button class="b s sm" onclick="App.quickExport('${k}','pdf')">⬇ PDF</button>` : ''}</div>
-  ${l.map(taskCard).join('') || '<div class="empty">No tasks here 👍</div>'}`;
+  ${l.map(t => taskCard(t, { remind: k === 'assigned' || k === 'overdue' })).join('') || '<div class="empty">No tasks here 👍</div>'}`;
 }
 
 /* ============ task detail ============ */
 function task(id) {
   const t = S.tasks.find(x => x.id === id);
   if (!t) return back() + '<div class="empty">Task not found or you do not have access.</div>';
-  const self = isSelf(t);
-  let h = back() + `<div class="card"><div class="row"><h2 class="f" style="margin:0">${esc(t.title)}</h2><span class="badge st-${t.status}">${STATUS[t.status]}</span></div>
-  <p style="white-space:pre-wrap;margin:10px 0">${esc(t.details) || '<span class="muted">No details</span>'}</p>
-  <div class="muted" style="line-height:1.7">Task ID: <b>${t.id.slice(0, 8).toUpperCase()}</b><br>
-  ${self ? 'Self task' : `Assigned by: <b>${esc(uname(t.by))}</b><br>Assigned to: <b>${esc(uname(t.to))}</b>`}<br>
-  Target date: <b>${t.target ? fmtD(t.target) : 'Not set'}</b> ${isOverdue(t) ? '<span class="badge st-Overdue">Overdue</span>' : ''}
-  ${t.groupName ? `<br>Group: ${esc(t.groupName)}` : ''}<br>Created: ${fmt(t.createdAt)}${t.completedAt ? `<br>Completed: ${fmt(t.completedAt)}` : ''}</div></div>`;
+  const self = isSelf(t), hist = t.history || [], last = hist[hist.length - 1];
+  const histItem = x => `<div class="hist"><b>${esc(uname(x.by))}</b> <span class="muted">· ${fmt(x.at)}</span>
+    <div style="white-space:pre-wrap;margin-top:3px">${esc(x.msg)}</div>
+    ${(x.files || []).map(f => `<span class="file" onclick="App.dl('${f.id}')">📎 ${esc(f.name)}</span>`).join('')}</div>`;
+  let h = back() + `<div class="card">
+  <div class="row" style="align-items:flex-start"><h2 class="f" style="margin:0">${esc(t.title)}</h2><span class="badge st-${t.status}">${STATUS[t.status]}</span></div>
+  <p class="desc">${esc(t.details) || '<span class="muted">No description</span>'}</p>
+  <div class="kv">🎯 Target date: <b>${t.target ? fmtD(t.target) : 'Not set'}</b> ${isOverdue(t) ? '<span class="badge st-Overdue">Overdue</span>' : ''}</div></div>`;
+
+  // latest submission / re-do note stays visible – the reviewer and assignee need it
+  if ((t.status === 'Submitted' || t.status === 'Redo') && last && hist.length > 1)
+    h += `<div class="card"><h3 style="margin:0 0 4px">${t.status === 'Submitted' ? '📥 Submission' : '↺ Re-do notes'}</h3>${histItem(last)}</div>`;
 
   if (t.to === me() && (t.status === 'Pending' || t.status === 'Redo'))
     h += `<div class="card"><h3 style="margin-top:0">${self ? '✅ Mark as Completed' : '✅ Submit as Completed'}</h3>
-    ${t.status === 'Redo' ? '<div class="banner" style="background:#fdf0ef;border-color:#efb1ac;color:#8c1d1d">↺ Sent back for re-do. See notes in Activity below.</div>' : ''}
     <label>Completion details</label><textarea id="rem" placeholder="What was done, remarks…"></textarea>
     <label>Attach files (PDF, photo, Word, Excel)</label><input type="file" id="fl" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.doc,.docx,.xls,.xlsx">
     <p class="muted">Photos are compressed automatically. Other files up to 700 KB each.</p>
@@ -302,7 +316,7 @@ function task(id) {
 
   if (t.by === me() && !self && t.status === 'Submitted') {
     const m = S.reviewMode;
-    h += `<div class="card"><h3 style="margin-top:0">🔍 Review Submission</h3><p class="muted">Check the submission in Activity below, then choose:</p>
+    h += `<div class="card"><h3 style="margin-top:0">🔍 Review</h3>
     <div class="rtiles"><div class="rt done ${m === 'done' ? 'on' : ''}" onclick="App.reviewMode('done')"><span>✔</span>Done</div>
     <div class="rt redo ${m === 'redo' ? 'on' : ''}" onclick="App.reviewMode('redo')"><span>↺</span>Re-Do</div></div>
     ${m === 'done' ? `<label>Remarks (optional)</label><textarea id="rv" placeholder="e.g. Good work"></textarea>
@@ -312,10 +326,24 @@ function task(id) {
       <button class="b no full" id="rvb" onclick="App.review('${t.id}',false)">Submit – Send for Re-Do</button>` : ''}</div>`;
   }
 
-  h += `<h3>Activity</h3>${(t.history || []).slice().reverse().map(x => `<div class="hist"><b>${esc(uname(x.by))}</b> <span class="muted">· ${fmt(x.at)}</span>
-    <div style="white-space:pre-wrap;margin-top:3px">${esc(x.msg)}</div>
-    ${(x.files || []).map(f => `<span class="file" onclick="App.dl('${f.id}')">📎 ${esc(f.name)}</span>`).join('')}</div>`).join('')}`;
-  if (t.by === me() && t.status !== 'Completed') h += `<button class="link" style="color:#c62828" onclick="App.delTask('${t.id}')">🗑 Delete this task</button>`;
+  if (canRemind(t))
+    h += `<div class="card row"><div class="f"><b>🔔 Reminder</b><div class="muted">${t.remindedAt ? 'Last reminded ' + ago(t.remindedAt) : 'Send a push / email reminder to ' + esc(uname(t.to))}</div></div>
+    <button class="b o sm" onclick="App.remind('${t.id}')">Send Reminder</button></div>`;
+
+  h += `<details class="card more"><summary>More details</summary>
+  <div class="kvs">
+   <div><span>Assigned by</span><b>${esc(uname(t.by))}</b></div>
+   <div><span>Assigned to</span><b>${self ? 'Self task' : esc(uname(t.to))}</b></div>
+   <div><span>Group</span><b>${esc(t.groupName || '—')}</b></div>
+   <div><span>Task ID</span><b>${t.id.slice(0, 8).toUpperCase()}</b></div>
+   <div><span>Created</span><b>${fmt(t.createdAt)}</b></div>
+   ${t.submittedAt ? `<div><span>Submitted</span><b>${fmt(t.submittedAt)}</b></div>` : ''}
+   ${t.completedAt ? `<div><span>Completed</span><b>${fmt(t.completedAt)}</b></div>` : ''}
+   ${t.remindedAt ? `<div><span>Last reminder</span><b>${fmt(t.remindedAt)}</b></div>` : ''}
+  </div>
+  <h3>Activity</h3>${hist.slice().reverse().map(histItem).join('')}
+  ${t.by === me() && t.status !== 'Completed' ? `<button class="link" style="color:#c62828" onclick="App.delTask('${t.id}')">🗑 Delete this task</button>` : ''}
+  </details>`;
   return h;
 }
 
@@ -378,7 +406,7 @@ function group(id) {
   ${g.members.map(m => `<div class="card row" style="padding:10px 12px"><img class="av sm" style="cursor:pointer" src="${pic(S.users[m]?.photo)}" onclick="App.go('member/${m}')"><div class="f" style="cursor:pointer" onclick="App.go('member/${m}')"><b>${m === me() ? 'You' : esc(uname(m))}</b> ${m === g.admin ? '<span class="badge st-Admin">Owner</span>' : isCoAdmin(g, m) ? '<span class="badge st-Admin">Admin</span>' : ''}<div class="muted">${esc(S.users[m]?.shortId || '')}</div></div>
    <button class="b sm" onclick="App.go('assign/${m}/${g.id}')">${m === me() ? 'Self' : 'Assign'}</button>${adm && m !== g.admin ? ` <button class="b s sm" onclick="App.toggleAdmin('${g.id}','${m}')">${isCoAdmin(g, m) ? '−Admin' : '+Admin'}</button>` : ''}${adm && m !== me() && m !== g.admin ? ` <button class="b s sm" title="Remove" onclick="App.removeMember('${g.id}','${m}')">✕</button>` : ''}</div>`).join('')}
   <div class="row"><h3 class="f">📢 Announcements</h3>${adm ? `<button class="b sm" onclick="App.go('announcement/${g.id}')">+ New</button>` : ''}</div>
-  ${S.announcements.filter(a => a.groupId === g.id).map(annCard).join('') || '<p class="muted">No announcements</p>'}
+  ${S.announcements.filter(a => a.groupId === g.id && annActive(a)).map(annCard).join('') || '<p class="muted">No active announcements</p>'}
   <div class="row"><h3 class="f">Group Tasks (${shown.length})</h3>${shown.length ? `<button class="b s sm" onclick="App.groupExport('${g.id}')">⬇ Export</button>` : ''}</div>
   ${adm ? `<select onchange="App.gfilter('${id}','member',this.value)"><option value="">👥 All members</option>${g.members.map(m => `<option value="${m}" ${gf.member === m ? 'selected' : ''}>${esc(m === me() ? 'You' : uname(m))}</option>`).join('')}</select>` : '<p class="muted">You see tasks you assigned or received. Admin sees all group tasks.</p>'}
   <div class="sel" style="margin:8px 0">${chip('open', 'Open')}${chip('Submitted', 'Under Review')}${chip('Completed', 'Completed')}${chip('', 'All')}</div>
@@ -399,39 +427,131 @@ function member(id) {
   <h2 style="margin-top:10px">${esc(u.name)}</h2><p class="muted" style="line-height:1.7">${u.designation ? esc(u.designation) + '<br>' : ''}User ID: <b>${esc(u.shortId || '')}</b></p>
   ${id !== me() ? `<button class="b" onclick="App.go('assign/${id}')">📝 Assign Task</button>` : ''}</div>`;
 }
-const annCard = a => `<div class="card" style="border-left:4px solid #1857c4"><b>${esc(a.title)}</b><div style="white-space:pre-wrap;font-size:14px;margin-top:6px">${esc(a.body)}</div>
-  <div class="muted" style="margin-top:6px">${esc(a.groupName || '')} · By ${esc(uname(a.by))}${a.target ? ' · Target: ' + fmtD(a.target) : ''} · ${fmt(a.at)}</div></div>`;
-function announcement(id) {
-  const g = S.groups.find(x => x.id === id);
-  if (!isAdmin(g)) return back() + '<div class="empty">Only group admins can post announcements.</div>';
-  return back() + `<div class="card"><h2>📢 New Announcement</h2><div class="muted">Group: ${esc(g.name)}</div>
-  <label>Title <span class="req">*</span></label><input id="an-title" maxlength="120">
-  <label>Notice <span class="req">*</span></label><textarea id="an-body"></textarea>
-  <label>Target date (optional)</label><input id="an-date" type="date" min="${todayStr()}">
-  <button class="b full" id="an-save" onclick="App.postAnnouncement('${id}')">Publish to Group</button></div>`;
+function annCard(a) {
+  const g = S.groups.find(x => x.id === a.groupId), adm = isAdmin(g), act = annActive(a), exp = annExp(a);
+  const state = a.cancelled ? '<span class="badge st-Redo">Cancelled</span>' : !act ? '<span class="badge st-Self">Expired</span>'
+    : exp ? `<span class="badge st-Submitted">Till ${fmtD(exp)}</span>` : '';
+  return `<div class="card ann ${act ? '' : 'off'}">
+  <div class="row" style="align-items:flex-start"><b class="f" style="font-size:15.5px">${esc(a.title)}</b>${state}</div>
+  <div class="desc" style="margin:6px 0">${esc(a.body)}</div>
+  <div class="muted">${esc(a.groupName || '')} · ${esc(uname(a.by))} · ${fmt(a.at)}${a.editedAt ? ' · edited' : ''}</div>
+  ${adm && !a.cancelled ? `<div class="cardact" style="justify-content:flex-end;gap:8px"><button class="b s sm" onclick="App.go('announcement/${a.groupId}/${a.id}')">✏️ Edit</button><button class="b s sm" style="color:#9b1c1c" onclick="App.cancelAnn('${a.id}')">✕ Cancel</button></div>` : ''}</div>`;
+}
+function announcement(gid, annId) {
+  const a = annId ? S.announcements.find(x => x.id === annId) : null;
+  const ags = adminGroups();
+  if (!ags.length) return back() + '<div class="empty">Only group admins can post announcements.</div>';
+  if (annId && (!a || !isAdmin(S.groups.find(x => x.id === a.groupId)))) return back() + '<div class="empty">Announcement not found or you are not an admin.</div>';
+  const sel = a ? a.groupId : (gid && ags.some(g => g.id === gid) ? gid : ags[0].id);
+  return back() + `<div class="card"><h2>📢 ${a ? 'Edit Announcement' : 'New Announcement'}</h2>
+  <label>Group</label>${a ? `<input value="${esc(a.groupName)}" readonly style="background:#f3f5f9">`
+    : `<select id="an-group">${ags.map(g => `<option value="${g.id}" ${g.id === sel ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>`}
+  <label>Title <span class="req">*</span></label><input id="an-title" maxlength="120" value="${esc(a?.title || '')}" placeholder="e.g. Safety meeting tomorrow">
+  <label>Description <span class="req">*</span></label><textarea id="an-body" placeholder="Details of the notice…">${esc(a?.body || '')}</textarea>
+  <label>Visible till (optional)</label><input id="an-date" type="date" min="${todayStr()}" value="${esc(a ? annExp(a) : '')}">
+  <p class="muted">After this date the notice hides automatically. Leave blank to keep it until you cancel it.</p>
+  ${a ? '<label class="chk"><input type="checkbox" id="an-notify"> Notify members about this update</label>' : ''}
+  <button class="b full" id="an-save" onclick="App.saveAnn('${sel}','${a ? a.id : ''}')">${a ? 'Save Changes' : 'Publish to Group'}</button></div>`;
 }
 function announcements() {
-  return back() + `<h3>📢 Announcements (${S.announcements.length})</h3>${S.announcements.map(annCard).join('') || '<div class="empty">No announcements</div>'}`;
+  const act = S.announcements.filter(annActive);
+  const old = S.announcements.filter(a => !annActive(a) && isAdmin(S.groups.find(g => g.id === a.groupId)));
+  return back() + `<div class="row"><h3 class="f">📢 Announcements (${act.length})</h3>${adminGroups().length ? `<button class="b sm" onclick="App.go('announcement')">＋ New</button>` : ''}</div>
+  ${act.map(annCard).join('') || '<div class="empty">No active announcements</div>'}
+  ${old.length ? `<details class="card more"><summary>Expired / cancelled (${old.length})</summary>${old.map(annCard).join('')}</details>` : ''}`;
 }
 /* ============ search / assign anyone ============ */
+const contactsOK = () => 'contacts' in navigator && 'ContactsManager' in window;
 function search() {
-  const r = S.results;
   return `<div class="card"><h2>📝 Assign a Task</h2>
-  <div class="row" style="margin-top:6px"><input id="q" class="f" placeholder="Name, mobile, email or User ID" onkeydown="if(event.key==='Enter')App.doSearch()"><button class="b sm" onclick="App.doSearch()">Search</button></div>
-  <p class="muted">No group needed – assign directly to any registered user.</p></div>
+  <input id="q" type="search" autocomplete="off" placeholder="Type name, mobile, email or User ID" oninput="App.suggest(this.value)" style="margin-top:8px">
+  ${contactsOK() ? '<button class="b s sm" style="margin-top:8px" onclick="App.pickContact()">📱 Pick from phone contacts</button>' : ''}
+  <div id="sugg"></div></div>
   <div class="card row" style="padding:10px 12px"><img class="av sm" src="${pic(S.me.photo)}"><div class="f"><b>Myself</b><div class="muted">Create a self task</div></div><button class="b o sm" onclick="App.go('assign/${me()}')">Self task</button></div>
-  ${r === null ? '' : r.length ? r.map(u => `<div class="card row" style="padding:10px 12px"><img class="av sm" src="${pic(u.photo)}"><div class="f"><b>${esc(u.name)}</b><div class="muted">${esc(u.shortId)} · ${esc(u.phone || u.email)}</div></div>
-  <button class="b sm" onclick="App.go('assign/${u.id}')">Assign</button></div>`).join('') : '<div class="empty">No user found. Ask them to install TaskSetu and sign up.</div>'}`;
+  <h3>Assign within my groups (${S.groups.length})</h3>
+  ${S.groups.map(g => `<details class="card gsel"><summary><img src="${gpic(g.photo)}" alt=""><div class="f"><b>${esc(g.name)}</b><div class="muted">${g.members.length} members</div></div></summary>
+   ${g.members.map(m => `<div class="row mrow"><img class="av sm" src="${pic(S.users[m]?.photo)}"><div class="f"><b>${m === me() ? 'You' : esc(uname(m))}</b><div class="muted">${esc(S.users[m]?.designation || S.users[m]?.shortId || '')}</div></div>
+   <button class="b sm" onclick="App.go('assign/${m}/${g.id}')">${m === me() ? 'Self' : 'Assign'}</button></div>`).join('')}</details>`).join('') || '<div class="empty">You have not joined any group yet.</div>'}`;
+}
+const hl = (txt, q) => { const t = esc(txt || ''); if (!q) return t; const i = (txt || '').toLowerCase().indexOf(q.toLowerCase()); return i < 0 ? t : esc(txt.slice(0, i)) + '<mark>' + esc(txt.slice(i, i + q.length)) + '</mark>' + esc(txt.slice(i + q.length)); };
+function renderSugg(list, q, loading, invitePhone) {
+  const box = $('#sugg'); if (!box) return;
+  const rows = list.slice(0, 12).map(u => `<div class="row sug" onclick="App.go('assign/${u.id}')"><img class="av sm" src="${pic(u.photo)}"><div class="f"><b>${hl(u.name, q)}</b>
+    <div class="muted">${hl(u.phone || '', q.replace(/\D/g, '') || '§')} ${u.designation ? '· ' + esc(u.designation) : ''} · ${esc(u.shortId || '')}</div></div><span class="b sm">Assign</span></div>`).join('');
+  const inv = invitePhone ? `<div class="banner info" style="margin-top:8px">📨 <div class="f" style="flex:1">${esc(invitePhone)} is not on TaskSetu yet.</div><button class="b w sm" onclick="App.invite('${invitePhone}')">Invite</button></div>` : '';
+  box.innerHTML = rows + (loading ? '<div class="muted" style="padding:8px 4px">Searching…</div>' : (!list.length && !inv ? '<div class="muted" style="padding:8px 4px">No match. Name search matches the start of the name (e.g. "Ravi").</div>' : '')) + inv;
+}
+function localMatch(q) {
+  const l = q.toLowerCase(), d = q.replace(/\D/g, '');
+  return Object.values(S.users).filter(u => u && u.id !== me() && u.name && ((u.name || '').toLowerCase().includes(l) || (d.length >= 3 && (u.phone || '').includes(d)) || (u.emailLower || '').includes(l) || (u.shortId || '').toLowerCase() === l));
 }
 async function findUsers(q) {
   q = q.trim(); if (!q) return [];
-  const c = collection(db, 'users'); let qs;
-  if (/^U[A-Z0-9]{7}$/i.test(q)) qs = query(c, where('shortId', '==', q.toUpperCase()));
-  else if (/^\+?[\d\s-]{6,}$/.test(q)) qs = query(c, where('phone', '==', q.replace(/\D/g, '').slice(-10)));
-  else if (q.includes('@')) qs = query(c, where('emailLower', '==', q.toLowerCase()));
-  else { const l = q.toLowerCase(); qs = query(c, where('nameLower', '>=', l), where('nameLower', '<=', l + '\uf8ff'), limit(20)); }
-  const s = await getDocs(qs);
-  return s.docs.map(d => ({ id: d.id, ...d.data() }));
+  const c = collection(db, 'users'), d = q.replace(/\D/g, ''), qs = [];
+  const range = (f, v) => query(c, where(f, '>=', v), where(f, '<=', v + '\uf8ff'), limit(10));
+  if (/^U[A-Z0-9]{7}$/i.test(q)) qs.push(query(c, where('shortId', '==', q.toUpperCase())));
+  if (/^\+?[\d\s-]+$/.test(q) && d.length >= 3) qs.push(range('phone', d.length > 10 ? d.slice(-10) : d));
+  else if (q.includes('@')) qs.push(range('emailLower', q.toLowerCase()));
+  else qs.push(range('nameLower', q.toLowerCase()));
+  const snaps = await Promise.all(qs.map(x => getDocs(x).catch(() => null)));
+  const out = new Map();
+  snaps.forEach(s => s && s.docs.forEach(x => out.set(x.id, { id: x.id, ...x.data() })));
+  return [...out.values()];
+}
+
+/* ============ analysis ============ */
+const DAY = 86400000;
+const doneAt = t => t.submittedAt || t.completedAt || 0;   // on-time judged on the assignee's submission, not review delay
+const onTime = t => t.status === 'Completed' && t.target && doneAt(t) && doneAt(t) <= new Date(t.target + 'T23:59:59').getTime();
+const redoCount = t => (t.history || []).filter(h => (h.msg || '').startsWith('↺')).length;
+const pct = (a, b) => b ? Math.round(a * 100 / b) : null;
+function metrics(l) {
+  const done = l.filter(t => t.status === 'Completed'), withT = done.filter(t => t.target);
+  const days = done.filter(t => t.completedAt && t.createdAt).map(t => (t.completedAt - t.createdAt) / DAY);
+  const reviewed = l.filter(t => t.status === 'Completed' || t.status === 'Redo' || redoCount(t));
+  const k = {
+    total: l.length, done: done.length, open: l.filter(t => t.status === 'Pending' || t.status === 'Redo').length,
+    review: l.filter(t => t.status === 'Submitted').length, overdue: l.filter(isOverdue).length,
+    completion: pct(done.length, l.length), ontime: pct(withT.filter(onTime).length, withT.length),
+    avgDays: days.length ? (days.reduce((a, b) => a + b, 0) / days.length) : null,
+    redoRate: pct(reviewed.filter(t => redoCount(t) > 0).length, reviewed.length)
+  };
+  const by = new Map();
+  l.filter(t => !isSelf(t)).forEach(t => { if (!by.has(t.to)) by.set(t.to, []); by.get(t.to).push(t); });
+  const members = [...by.entries()].map(([id, ts]) => {
+    const d = ts.filter(t => t.status === 'Completed'), wt = d.filter(t => t.target), dd = d.filter(t => t.completedAt && t.createdAt).map(t => (t.completedAt - t.createdAt) / DAY);
+    return { id, name: uname(id), assigned: ts.length, done: d.length, open: ts.filter(t => t.status !== 'Completed').length,
+      ontime: pct(wt.filter(onTime).length, wt.length), overdue: ts.filter(isOverdue).length, redo: ts.reduce((a, t) => a + redoCount(t), 0),
+      avgDays: dd.length ? dd.reduce((a, b) => a + b, 0) / dd.length : null };
+  }).sort((a, b) => b.assigned - a.assigned || a.name.localeCompare(b.name));
+  const now = new Date(); now.setHours(0, 0, 0, 0); const dow = (now.getDay() + 6) % 7; const w0 = now.getTime() - dow * DAY;
+  const weeks = Array.from({ length: 8 }, (_, i) => { const s = w0 - (7 - i) * 7 * DAY; return { s, e: s + 7 * DAY, created: 0, closed: 0 }; });
+  l.forEach(t => weeks.forEach(w => { if (t.createdAt >= w.s && t.createdAt < w.e) w.created++; if (t.completedAt >= w.s && t.completedAt < w.e) w.closed++; }));
+  return { k, members, weeks };
+}
+const fmtP = v => v === null ? '—' : v + '%';
+const fmtDays = v => v === null ? '—' : (v < 1 ? '<1' : v.toFixed(1)) + ' d';
+function analysisView(l) {
+  if (!l.length) return '';
+  const { k, members, weeks } = metrics(l);
+  const seg = (n, cls) => n ? `<span class="${cls}" style="flex:${n}" title="${n}"></span>` : '';
+  const mx = Math.max(1, ...weeks.map(w => Math.max(w.created, w.closed)));
+  return `<div class="card"><h3 style="margin-top:0">📈 Analysis</h3>
+  <div class="kpis">
+   <div><b>${fmtP(k.completion)}</b><span>Completion</span></div>
+   <div><b>${fmtP(k.ontime)}</b><span>On-time</span></div>
+   <div><b>${fmtDays(k.avgDays)}</b><span>Avg. to close</span></div>
+   <div><b class="${k.overdue ? 'bad' : ''}">${k.overdue}</b><span>Overdue</span></div>
+   <div><b>${k.review}</b><span>Under review</span></div>
+   <div><b>${fmtP(k.redoRate)}</b><span>Re-do rate</span></div></div>
+  <div class="sbar">${seg(k.done, 'c')}${seg(k.review, 'r')}${seg(k.open - k.overdue > 0 ? k.open - k.overdue : 0, 'p')}${seg(k.overdue, 'o')}</div>
+  <div class="legend"><i class="c"></i>Done ${k.done} <i class="r"></i>Review ${k.review} <i class="p"></i>Open ${Math.max(0, k.open - k.overdue)} <i class="o"></i>Overdue ${k.overdue}</div>
+  <h4>Last 8 weeks</h4>
+  <div class="weeks">${weeks.map(w => `<div class="wk"><div class="bars"><span class="cr" style="height:${w.created / mx * 100}%"></span><span class="cl" style="height:${w.closed / mx * 100}%"></span></div><small>${new Date(w.s).getDate()}/${new Date(w.s).getMonth() + 1}</small></div>`).join('')}</div>
+  <div class="legend"><i class="cr"></i>Created <i class="cl"></i>Completed</div>
+  ${members.length ? `<h4>Member-wise</h4><div class="tblwrap"><table class="mt"><tr><th>Member</th><th>Tasks</th><th>Done</th><th>On-time</th><th>Overdue</th><th>Re-do</th><th>Avg</th></tr>
+   ${members.map(m => `<tr onclick="App.rfilter('member','${m.id}')"><td>${esc(m.id === me() ? 'You' : m.name)}</td><td>${m.assigned}</td><td>${m.done}</td><td>${fmtP(m.ontime)}</td><td class="${m.overdue ? 'bad' : ''}">${m.overdue}</td><td>${m.redo}</td><td>${fmtDays(m.avgDays)}</td></tr>`).join('')}</table></div>` : ''}
+  <p class="muted" style="margin-bottom:0">On-time = submitted by the target date (tasks with a target only). Avg = days from assignment to completion. Figures come from task records only – consider task size and dependencies before drawing conclusions.</p></div>`;
 }
 
 /* ============ reports & export ============ */
@@ -463,13 +583,17 @@ function reports() {
    <div><label>Member</label><select onchange="App.rfilter('member',this.value)">${opt('', 'All members', f.member)}${memberIds.map(m => opt(m, m === me() ? 'You' : uname(m), f.member)).join('')}</select></div>
    <div><label>Status</label><select onchange="App.rfilter('status',this.value)">${opt('', 'All', f.status)}${opt('Pending', 'Pending', f.status)}${opt('Submitted', 'Under Review', f.status)}${opt('Redo', 'Re-do', f.status)}${opt('Completed', 'Completed', f.status)}${opt('Overdue', 'Overdue', f.status)}</select></div>
    <div><label>Type</label><select onchange="App.rfilter('role',this.value)">${opt('', 'All', f.role)}${opt('toMe', 'Assigned to me', f.role)}${opt('byMe', 'Assigned by me', f.role)}${opt('self', 'Self tasks', f.role)}</select></div>
+  </div>
+  <div class="daterow">
    <div><label>Created from</label><input type="date" value="${f.from}" onchange="App.rfilter('from',this.value)"></div>
    <div><label>Created to</label><input type="date" value="${f.to}" onchange="App.rfilter('to',this.value)"></div></div>
   ${g && !isAdmin(g) ? '<p class="muted">Only the group admin sees every member’s tasks.</p>' : ''}
   <div class="sumrow"><span class="badge st-Self">Total ${l.length}</span><span class="badge st-Pending">Pending ${c('Pending') + c('Redo')}</span><span class="badge st-Submitted">Review ${c('Submitted')}</span><span class="badge st-Completed">Done ${c('Completed')}</span><span class="badge st-Overdue">Overdue ${l.filter(isOverdue).length}</span></div>
   <div class="grid2" style="margin-top:6px"><button class="b ok" onclick="App.exportX('xlsx')" ${l.length ? '' : 'disabled'}>⬇ Excel</button><button class="b no" onclick="App.exportX('pdf')" ${l.length ? '' : 'disabled'}>⬇ PDF</button></div>
   <button class="link" onclick="App.rreset()">Clear filters</button></div>
-  ${l.slice(0, 50).map(taskCard).join('') || '<div class="empty">No tasks match the filters</div>'}${l.length > 50 ? `<p class="muted" style="text-align:center">Showing 50 of ${l.length}. Export to see all.</p>` : ''}`;
+  ${analysisView(l)}
+  <h3>Tasks (${l.length})</h3>
+  ${l.slice(0, 50).map(t => taskCard(t)).join('') || '<div class="empty">No tasks match the filters</div>'}${l.length > 50 ? `<p class="muted" style="text-align:center">Showing 50 of ${l.length}. Export to see all.</p>` : ''}`;
 }
 const CDN = {
   xlsx: 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js',
@@ -517,6 +641,12 @@ async function doExport(type, list, title) {
       ['Total', list.length], ['Pending / Re-do', list.filter(t => t.status === 'Pending' || t.status === 'Redo').length],
       ['Under Review', list.filter(t => t.status === 'Submitted').length], ['Completed', list.filter(t => t.status === 'Completed').length], ['Overdue', list.filter(isOverdue).length]];
       const ws2 = X.utils.aoa_to_sheet(sum); ws2['!cols'] = [{ wch: 18 }, { wch: 40 }]; X.utils.book_append_sheet(wb, ws2, 'Summary');
+      const M = metrics(list);
+      const an = [['Metric', 'Value'], ['Total tasks', M.k.total], ['Completed', M.k.done], ['Completion %', fmtP(M.k.completion)], ['On-time %', fmtP(M.k.ontime)],
+        ['Avg days to close', M.k.avgDays === null ? '-' : +M.k.avgDays.toFixed(1)], ['Overdue', M.k.overdue], ['Under review', M.k.review], ['Re-do rate', fmtP(M.k.redoRate)], [],
+        ['Member', 'Tasks', 'Done', 'On-time %', 'Overdue', 'Re-do', 'Avg days'],
+        ...M.members.map(m => [m.name, m.assigned, m.done, fmtP(m.ontime), m.overdue, m.redo, m.avgDays === null ? '-' : +m.avgDays.toFixed(1)])];
+      const ws3 = X.utils.aoa_to_sheet(an); ws3['!cols'] = [{ wch: 24 }, { wch: 10 }, { wch: 8 }, { wch: 10 }, { wch: 9 }, { wch: 8 }, { wch: 9 }]; X.utils.book_append_sheet(wb, ws3, 'Analysis');
       const out = X.write(wb, { bookType: 'xlsx', type: 'array' });
       await saveBlob(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fname + '.xlsx');
     } else {
@@ -531,6 +661,15 @@ async function doExport(type, list, title) {
         alternateRowStyles: { fillColor: [244, 247, 252] }, columnStyles: { 2: { cellWidth: 45 }, 10: { cellWidth: 55 } },
         didDrawPage: () => { d.setFontSize(8); d.setTextColor(140); d.text('Page ' + d.internal.getNumberOfPages(), d.internal.pageSize.getWidth() - 25, d.internal.pageSize.getHeight() - 6); }
       });
+      const M = metrics(list);
+      if (M.members.length) {
+        d.addPage(); d.setFontSize(13); d.setTextColor(11, 61, 145); d.text('Analysis', 14, 14);
+        d.setFontSize(9.5); d.setTextColor(80);
+        d.text(`Completion ${fmtP(M.k.completion)}  |  On-time ${fmtP(M.k.ontime)}  |  Avg to close ${fmtDays(M.k.avgDays)}  |  Overdue ${M.k.overdue}  |  Re-do rate ${fmtP(M.k.redoRate)}`, 14, 20);
+        d.autoTable({ startY: 24, head: [['Member', 'Tasks', 'Done', 'On-time', 'Overdue', 'Re-do', 'Avg days']],
+          body: M.members.map(m => [latin(m.name), m.assigned, m.done, fmtP(m.ontime), m.overdue, m.redo, fmtDays(m.avgDays)]),
+          styles: { fontSize: 9 }, headStyles: { fillColor: [11, 61, 145] } });
+      }
       await saveBlob(d.output('blob'), fname + '.pdf');
     }
   } catch (e) { err(e); }
@@ -552,18 +691,19 @@ function profileView(first) {
   <div style="margin-top:8px">🔔 Notifications: <b>${perm === 'granted' ? (S.pushOn ? 'On (push) ✅' : 'On (in-app only) ⚠️') : perm === 'denied' ? 'Blocked – enable in phone settings' : 'Off'}</b>
   ${perm !== 'denied' && perm !== 'unsupported' ? ` <button class="b sm" onclick="App.enablePush()">${perm === 'granted' ? 'Re-register' : 'Enable'}</button>` : ''}</div>
   ${S.pushErr ? `<div class="muted" style="color:#a11a1a">Reason: ${esc(S.pushErr)}</div>` : ''}
-  ${S.pushOn ? `<button class="b o sm" style="margin-top:8px" onclick="App.testPush()">🧪 Send test notification (arrives in 10 sec)</button>` : ''}
+  <div class="setrow"><div class="f"><b>📧 Email notifications</b><div class="muted">New tasks, reminders and announcements to ${esc(S.user.email)}</div></div>
+   <label class="switch"><input type="checkbox" ${m.emailNotify !== false ? 'checked' : ''} onchange="App.setEmailPref(this.checked)"><span></span></label></div>
   <label>Change password</label>${pwField('op', 'Current password', 'current-password')}${pwField('np', 'New password (min 6)', 'new-password')}
   <button class="b s sm" style="margin-top:8px" onclick="App.changePw()">Update Password</button>
   ${installHint()}<div style="margin-top:12px"><button class="b no sm" onclick="App.logout()">Logout</button></div>
-  <p class="muted">Login: ${esc(S.user.email)} · Version ${appSettings.appVersion}</p></div>`}`;
+  <p class="muted">Login: ${esc(S.user.email)} · Version ${APP_VERSION}</p></div>`}`;
 }
 
 /* ============ notifications ============ */
 function notes() {
   setTimeout(() => S.notes.filter(n => !n.read).forEach(n => updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => { })), 1200);
   return `<div class="row"><h3 class="f">🔔 Notifications</h3>${S.notes.length ? `<button class="b s sm" onclick="App.clearNotes()">Clear all</button>` : ''}</div>
-  ${S.notes.map(n => `<div class="card note ${n.read ? '' : 'unread'}" onclick="App.go('${n.taskId ? 'task/' + n.taskId : n.groupId ? 'group/' + n.groupId : 'home'}')">
+  ${S.notes.map(n => `<div class="card note ${n.read ? '' : 'unread'}" onclick="App.go('${n.taskId ? 'task/' + n.taskId : n.kind === 'announce' ? 'announcements' : n.groupId ? 'group/' + n.groupId : 'home'}')">
   ${esc(n.msg)}<div class="muted">${fmt(n.at)}</div></div>`).join('') || '<div class="empty">No notifications</div>'}`;
 }
 async function notify(to, msg, extra = {}) {
@@ -613,13 +753,6 @@ window.App = {
     const src = type === 'g' ? gpic(S.groups.find(x => x.id === id)?.photo) : pic(S.users[id]?.photo);
     openPhoto(src);
   },
-  async testPush() {
-    if (!pushEndpointOk()) return toast('Admin: pushEndpoint not set in firebase-config.js');
-    toast('Sending… lock your phone now');
-    const r = await sendPush({ test: true });
-    if (!r || r.error) return toast('Test failed: ' + ((r && r.error) || 'no response'));
-    toast(r.devices ? `Test will arrive in ~10 sec on ${r.devices} device(s)` : 'No device registered – tap Re-register');
-  },
   async toggleAdmin(gid, id) {
     const g = S.groups.find(x => x.id === gid);
     if (!isAdmin(g)) return toast('Admin only');
@@ -632,19 +765,82 @@ window.App = {
       toast('Admin role updated'); done();
     } catch (e) { err(e); }
   },
-  async postAnnouncement(gid) {
-    const g = S.groups.find(x => x.id === gid), title = $('#an-title').value.trim(), body = $('#an-body').value.trim(), target = $('#an-date').value || '';
-    if (!title || !body) return toast('Enter title and notice');
-    if (!isAdmin(g)) return toast('Admin only');
+  async saveAnn(gid, annId) {
+    const sel = $('#an-group'); if (sel) gid = sel.value;
+    const g = S.groups.find(x => x.id === gid), title = $('#an-title').value.trim(), body = $('#an-body').value.trim(), expiresOn = $('#an-date').value || '';
+    if (!title || !body) return toast('Enter title and description');
+    if (!isAdmin(g)) return toast('Only group admins can do this');
+    if (expiresOn && expiresOn < todayStr()) return toast('Visible-till date cannot be in the past');
     busy('an-save', true);
     try {
-      await addDoc(collection(db, 'announcements'), { groupId: gid, groupName: g.name, title, body, target, by: me(), viewers: g.members, at: Date.now() });
-      await Promise.all(g.members.filter(id => id !== me()).map(id => notify(id, `📢 ${g.name}: ${title}`, { groupId: gid })));
-      toast('Announcement published'); go('group/' + gid);
+      if (annId) {
+        await updateDoc(doc(db, 'announcements', annId), { title, body, expiresOn, editedAt: Date.now(), editedBy: me() });
+        if ($('#an-notify')?.checked) await Promise.all(g.members.filter(id => id !== me()).map(id => notify(id, `📢 Updated – ${g.name}: ${title}`, { groupId: gid, annId, kind: 'announce' })));
+        toast('Announcement updated');
+      } else {
+        const ref = await addDoc(collection(db, 'announcements'), { groupId: gid, groupName: g.name, title, body, expiresOn, cancelled: false, by: me(), viewers: g.members, at: Date.now() });
+        await Promise.all(g.members.filter(id => id !== me()).map(id => notify(id, `📢 ${g.name}: ${title}`, { groupId: gid, annId: ref.id, kind: 'announce' })));
+        toast('Announcement published');
+      }
+      history.back();
     } catch (e) { busy('an-save', false); err(e); }
   },
-  authView(v) { S.authView = v; render(); },
-  togglePw(id, b) { const i = $('#' + id); i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? 'Show' : 'Hide'; },
+  async cancelAnn(id) {
+    const a = S.announcements.find(x => x.id === id);
+    if (!a || !confirm(`Cancel "${a.title}"?\nMembers will no longer see it.`)) return;
+    try { await updateDoc(doc(db, 'announcements', id), { cancelled: true, editedAt: Date.now(), editedBy: me() }); toast('Announcement cancelled'); }
+    catch (e) { err(e); }
+  },
+  async remind(id) {
+    const t = S.tasks.find(x => x.id === id);
+    if (!t || !canRemind(t)) return;
+    if (t.remindedAt && Date.now() - t.remindedAt < REMIND_GAP)
+      return toast(`Already reminded ${ago(t.remindedAt)}. Next reminder possible after ${new Date(t.remindedAt + REMIND_GAP).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`);
+    try {
+      await updateDoc(doc(db, 'tasks', id), { remindedAt: Date.now() });
+      await notify(t.to, `⏰ Reminder from ${S.me.name}: "${t.title}"${t.target ? ' – target ' + fmtD(t.target) : ''}${isOverdue(t) ? ' (overdue)' : ''}`, { taskId: id, kind: 'remind' });
+      toast('🔔 Reminder sent to ' + uname(t.to));
+    } catch (e) { err(e); }
+  },
+  async setEmailPref(on) {
+    try { await updateDoc(doc(db, 'users', me()), { emailNotify: on }); toast(on ? '📧 Email notifications on' : 'Email notifications off'); }
+    catch (e) { err(e); }
+  },
+  suggest(q) {
+    clearTimeout(S.sugT); const v = q.trim();
+    if (!v) { renderSugg([], '', false); $('#sugg').innerHTML = ''; return; }
+    const seq = (S.sugSeq = (S.sugSeq || 0) + 1);
+    renderSugg(localMatch(v), v, true);
+    S.sugT = setTimeout(async () => {
+      try {
+        const remote = await findUsers(v);
+        if (seq !== S.sugSeq) return;
+        remote.forEach(u => S.users[u.id] = u);
+        const m = new Map(); [...localMatch(v), ...remote].forEach(u => { if (u.id !== me()) m.set(u.id, u); });
+        const d = v.replace(/\D/g, '');
+        renderSugg([...m.values()], v, false, !m.size && d.length >= 10 ? d.slice(-10) : '');
+      } catch (e) { if (seq === S.sugSeq) renderSugg(localMatch(v), v, false); }
+    }, 250);
+  },
+  async pickContact() {
+    try {
+      const [c] = await navigator.contacts.select(['name', 'tel'], { multiple: false });
+      if (!c) return;
+      const tels = [...new Set((c.tel || []).map(x => x.replace(/\D/g, '').slice(-10)).filter(x => x.length === 10))];
+      const name = (c.name || [])[0] || '';
+      $('#q').value = name || tels[0] || '';
+      if (!tels.length) return App.suggest(name);
+      renderSugg([], name, true);
+      const found = new Map();
+      for (const t of tels) (await getDocs(query(collection(db, 'users'), where('phone', '==', t)))).docs.forEach(x => found.set(x.id, { id: x.id, ...x.data() }));
+      found.forEach(u => S.users[u.id] = u);
+      renderSugg([...found.values()].filter(u => u.id !== me()), '', false, found.size ? '' : tels[0]);
+    } catch (e) { if (e.name !== 'AbortError') toast('Could not open contacts'); }
+  },
+  invite(phone) {
+    const link = location.origin + location.pathname;
+    window.open(`https://wa.me/91${phone}?text=` + encodeURIComponent(`Please install TaskSetu to receive official tasks:\n${link}\n\nOpen in Safari (iPhone) or Chrome (Android) → Add to Home Screen → Sign up.`), '_blank');
+  },
   async login() {
     const e = $('#em').value.trim(), p = $('#pw').value;
     if (!validEmail(e)) return toast('Enter a valid email'); if (!p) return toast('Enter password');
@@ -759,11 +955,6 @@ window.App = {
     } catch (e) { err(e); }
   },
   gfilter(id, k, v) { S.gf[id] = { ...(S.gf[id] || {}), [k]: v }; done(); },
-  async doSearch() {
-    const q = $('#q').value;
-    try { S.results = (await findUsers(q)).filter(u => u.id !== me()); S.results.forEach(u => S.users[u.id] = u); done(); $('#q').value = q; }
-    catch (e) { err(e); }
-  },
 
   /* tasks */
   async assign(to, gid) {
@@ -779,7 +970,7 @@ window.App = {
         history: [{ by: me(), at: now, msg: (self ? 'Self task created' : 'Task assigned') + (target ? '. Target date: ' + fmtD(target) : ''), files: [] }],
         createdAt: now, updatedAt: now
       });
-      if (!self) await notify(to, `New task from ${S.me.name}: "${title}"${target ? ' (Target ' + fmtD(target) + ')' : ''}`, { taskId: ref.id });
+      if (!self) await notify(to, `New task from ${S.me.name}: "${title}"${target ? ' (Target ' + fmtD(target) + ')' : ''}`, { taskId: ref.id, kind: 'task' });
       toast(self ? 'Self task created' : 'Task assigned & notification sent'); go('task/' + ref.id);
     } catch (e) { busy('ab', false); err(e); }
   },
