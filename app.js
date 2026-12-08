@@ -1,18 +1,32 @@
-// TaskSetu v3.2 – Official Task Manager (Firebase PWA)
+// TaskSetu v3.4 (final) – Official Task Manager (Firebase PWA)
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
   getAuth, onAuthStateChanged, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword,
-  sendPasswordResetEmail, updatePassword, EmailAuthProvider, reauthenticateWithCredential
+  sendPasswordResetEmail, updatePassword, EmailAuthProvider, reauthenticateWithCredential, deleteUser, sendEmailVerification
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, getDoc, setDoc, updateDoc, addDoc, deleteDoc,
-  collection, query, where, onSnapshot, getDocs, arrayUnion, arrayRemove, limit
+  collection, query, where, onSnapshot, getDocs, arrayUnion, arrayRemove, limit, serverTimestamp, terminate, clearIndexedDbPersistence
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { getMessaging, getToken, isSupported } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging.js";
+import { initializeAppCheck, ReCaptchaV3Provider } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check.js";
 import { firebaseConfig, appSettings } from "./firebase-config.js";
 
 /* ============ helpers ============ */
-const APP_VERSION = '3.2.0';
+const APP_VERSION = '3.4.1';
+// Must match the domain list in firestore.rules (okUser function)
+const ALLOWED_DOMAINS = ['hpcl.in', 'gmail.com'];
+// Must match verifiedEmail() in firestore.rules and REQUIRE_VERIFIED in the Worker.
+// Set to false ONLY if HPCL mail blocks Firebase verification emails (see guide, Step 2B).
+const REQUIRE_VERIFIED = true;
+// Attachments: extension -> MIME. The same list is enforced in firestore.rules.
+const FILE_TYPES = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+  doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
+const MIME_EXT = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx', 'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx' };
+const tsMs = v => typeof v === 'number' ? v : (v && typeof v.toMillis === 'function') ? v.toMillis() : 0;
 const $ = s => document.querySelector(s);
 const app = $('#app');
 const esc = s => (s ?? '').toString().replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -24,30 +38,55 @@ const fmtD = s => s ? new Date(s + 'T00:00:00').toLocaleDateString('en-IN', { da
 const fmtDms = ms => ms ? new Date(ms).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
 const DEFPIC = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><rect width='40' height='40' fill='%23dfe5ef'/><circle cx='20' cy='15' r='7' fill='%23fff'/><ellipse cx='20' cy='35' rx='13' ry='10' fill='%23fff'/></svg>";
 const GRPPIC = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><rect width='40' height='40' fill='%23e7eefb'/><circle cx='13' cy='17' r='5' fill='%237d9bd6'/><circle cx='27' cy='17' r='5' fill='%237d9bd6'/><circle cx='20' cy='14' r='6' fill='%231857c4'/><ellipse cx='20' cy='32' rx='12' ry='8' fill='%231857c4'/></svg>";
-const pic = p => p || DEFPIC, gpic = p => p || GRPPIC;
+// v3.3 security: only real base64 images are ever placed in src="..." (blocks HTML/script injection through photos)
+const IMG_OK = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const pic = p => (typeof p === 'string' && IMG_OK.test(p)) ? p : DEFPIC, gpic = p => (typeof p === 'string' && IMG_OK.test(p)) ? p : GRPPIC;
+// v3.3 security: every ID that is placed inside onclick="..." is reduced to safe characters
+const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const sid = v => String(v ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 128);
+const sids = a => Array.isArray(a) ? a.map(sid).filter(Boolean) : [];
+function clean(kind, id, d) {
+  if (!SAFE_ID.test(id || '') || !d) return null;
+  const o = { ...d, id };
+  if (kind === 'users') { o.shortId = sid(o.shortId); }
+  if (kind === 'groups') { o.admin = sid(o.admin); o.admins = sids(o.admins); o.members = sids(o.members); o.name = String(o.name || ''); }
+  if (kind === 'tasks') {
+    ['by', 'to', 'groupId'].forEach(k => o[k] = sid(o[k])); o.viewers = sids(o.viewers); o.remindedAt = tsMs(o.remindedAt);
+    o.history = (Array.isArray(o.history) ? o.history : []).map(h => ({ ...h, by: sid(h && h.by), files: (Array.isArray(h && h.files) ? h.files : []).map(f => ({ id: sid(f && f.id), name: String((f && f.name) || 'file') })) }));
+  }
+  if (kind === 'ann') { ['groupId', 'by', 'editedBy'].forEach(k => o[k] = sid(o[k])); o.viewers = sids(o.viewers); }
+  if (kind === 'notes') { ['from', 'to', 'taskId', 'groupId', 'annId'].forEach(k => o[k] = sid(o[k])); }
+  return o;
+}
+const cleanAll = (kind, snap) => snap.docs.map(d => clean(kind, d.id, d.data())).filter(Boolean);
 const STATUS = { Pending: 'Pending', Submitted: 'Under Review', Completed: 'Completed', Redo: 'Re-do' };
 const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 3200); };
 const AUTH_MSG = {
   'auth/invalid-credential': 'Wrong email or password', 'auth/wrong-password': 'Wrong email or password', 'auth/user-not-found': 'No account with this email. Please sign up.',
-  'auth/email-already-in-use': 'This email is already registered. Please login.', 'auth/weak-password': 'Password must be at least 6 characters',
+  'auth/email-already-in-use': 'This email is already registered. Please login.', 'auth/weak-password': 'Password must be at least 8 characters',
   'auth/invalid-email': 'Invalid email address', 'auth/too-many-requests': 'Too many attempts. Please wait a few minutes.',
-  'auth/network-request-failed': 'No internet connection', 'permission-denied': 'Not allowed for your role', 'auth/requires-recent-login': 'Please logout and login again, then retry'
+  'auth/network-request-failed': 'No internet connection', 'permission-denied': 'Not allowed (permission). If this is new, ask the app admin to check the rules.', 'auth/requires-recent-login': 'Please logout and login again, then retry'
 };
 const err = e => { console.error(e); toast(AUTH_MSG[e?.code] || ('Error: ' + (e?.message || e))); };
 const go = p => { location.hash = '#/' + p; };
-const route = () => location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+const route = () => location.hash.replace(/^#\/?/, '').split('/').map(x => { try { return sid(decodeURIComponent(x)); } catch (e) { return ''; } });
 const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const latin = s => (s ?? '').toString().replace(/[–—]/g, '-').replace(/[^\x20-\x7E\u00A0-\u00FF\n]/g, '').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
 
 /* ============ state ============ */
 const S = {
-  user: null, me: null, authReady: false, profileLoaded: false, tasks: [], groups: [], announcements: [], notes: [], users: {}, pending: new Set(),
+  user: null, me: null, authReady: false, profileLoaded: false, tasks: [], groups: [], announcements: [], notes: [], users: {}, pending: new Set(), missing: new Set(), retryAt: {},
   unsub: [], firstNotes: true, authView: 'login', deferredPrompt: null, tmpPhoto: null, tmpGroupPhoto: null, results: null,
-  pushOn: false, pushSupported: false, reviewMode: null,
-  rf: { scope: 'all', member: '', status: '', role: '', from: '', to: '' }, gf: {}
+  pushOn: false, pushSupported: false, pushErr: '', reviewMode: null, setOpen: false,
+  rf: { scope: 'all', member: '', status: '', role: '', from: '', to: '' }, gf: {}, raf: { scope: '', status: '', from: '', to: '' }, gfav: false, delOpen: false
 };
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.deferredPrompt = e; refresh(); });
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data && e.data.type === 'TS_NAV' && e.data.hash) location.hash = e.data.hash;
+  });
+}
 
 const configured = firebaseConfig.apiKey && !firebaseConfig.apiKey.startsWith('PASTE');
 let auth, db, msgReady = Promise.resolve(null);
@@ -55,6 +94,10 @@ if (!configured) {
   app.innerHTML = `<div class="center"><img src="icons/icon-192.png" width="96"><h2>Setup pending</h2><p>Paste your Firebase config in <b>firebase-config.js</b>.</p></div>`;
 } else {
   const fb = initializeApp(firebaseConfig);
+  // Optional App Check (blocks scripted access). Enabled only when appCheckKey is set in firebase-config.js
+  if (appSettings.appCheckKey && !String(appSettings.appCheckKey).startsWith('PASTE')) {
+    try { initializeAppCheck(fb, { provider: new ReCaptchaV3Provider(appSettings.appCheckKey), isTokenAutoRefreshEnabled: true }); } catch (e) { console.warn('App Check', e); }
+  }
   auth = getAuth(fb);
   db = initializeFirestore(fb, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
   msgReady = isSupported().then(ok => ok ? getMessaging(fb) : null).catch(() => null);
@@ -67,29 +110,42 @@ function boot() {
   if (r[0] === 'join' && r[1]) localStorage.setItem('ts_join', r[1].toUpperCase());
   onAuthStateChanged(auth, u => {
     S.unsub.forEach(f => f()); S.unsub = [];
-    Object.assign(S, { user: u, me: null, authReady: true, profileLoaded: false, tasks: [], groups: [], announcements: [], notes: [], firstNotes: true });
+    Object.assign(S, {
+      user: u, me: null, authReady: true, profileLoaded: false,
+      tasks: [], groups: [], announcements: [], notes: [],
+      users: {}, pending: new Set(), missing: new Set(), retryAt: {},
+      firstNotes: true, pushOn: false, pushErr: '', tmpPhoto: null, tmpGroupPhoto: null,
+      results: null, reviewMode: null, gf: {}, delOpen: false, setOpen: false
+    });
     if (!u) return render();
+    // v3.4: unverified email → show the verify screen only; no data is loaded (rules would refuse it anyway)
+    if (REQUIRE_VERIFIED && !u.emailVerified) {
+      S.profileLoaded = true;
+      const k = 'ts_vsent_' + u.uid;
+      if (!localStorage.getItem(k)) { localStorage.setItem(k, '1'); sendEmailVerification(u).catch(e => console.warn('verify mail', e)); }
+      return render();
+    }
     S.unsub.push(onSnapshot(doc(db, 'users', u.uid), d => {
       const wasNew = !S.me;
-      S.me = d.exists() ? { id: d.id, ...d.data() } : null;
+      S.me = d.exists() ? clean('users', d.id, d.data()) : null;
       if (S.me) S.users[u.uid] = S.me;
       S.profileLoaded = true;
       if (S.me && wasNew) setupPush(false);
       refresh();
     }, err));
     S.unsub.push(onSnapshot(query(collection(db, 'groups'), where('members', 'array-contains', u.uid)), s => {
-      S.groups = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name)); refresh();
+      S.groups = cleanAll('groups', s); refresh();
     }, err));
     S.unsub.push(onSnapshot(query(collection(db, 'announcements'), where('viewers', 'array-contains', u.uid)), snap => {
-      S.announcements = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.at - a.at); refresh();
+      S.announcements = cleanAll('ann', snap).sort((a, b) => (b.at || 0) - (a.at || 0)); refresh();
     }, err));
     S.unsub.push(onSnapshot(query(collection(db, 'tasks'), where('viewers', 'array-contains', u.uid)), s => {
-      S.tasks = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)); refresh();
+      S.tasks = cleanAll('tasks', s).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)); refresh();
     }, err));
     S.unsub.push(onSnapshot(query(collection(db, 'notifications'), where('to', '==', u.uid)), s => {
       if (!S.firstNotes) s.docChanges().forEach(c => { if (c.type === 'added' && !c.doc.data().read) inAppAlert(c.doc.data().msg); });
       S.firstNotes = false;
-      S.notes = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.at - a.at).slice(0, 100);
+      S.notes = cleanAll('notes', s).sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 100);
       if (navigator.setAppBadge) { const n = unread(); n ? navigator.setAppBadge(n).catch(() => { }) : navigator.clearAppBadge?.().catch(() => { }); }
       refresh();
     }, err));
@@ -133,7 +189,7 @@ async function sendPush(body) {
   if (!pushEndpointOk() || !S.user) return null;
   try {
     const t = await S.user.getIdToken();
-    const r = await fetch(appSettings.pushEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t }, body: JSON.stringify(body) });
+    const r = await fetch(appSettings.pushEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t }, body: JSON.stringify(body), keepalive: true });
     return await r.json().catch(() => ({ ok: r.ok }));
   } catch (e) { console.warn('push send failed', e); return { error: e.message }; }
 }
@@ -153,12 +209,20 @@ function refresh() {
 const done = () => { document.activeElement?.blur(); render(); };
 function updateBadge() { const b = $('#badge'); if (!b) return; const n = unread(); b.textContent = n; b.hidden = !n; }
 const unread = () => S.notes.filter(n => !n.read).length;
-const uname = id => S.users[id]?.name || (S.pending.has(id) ? '…' : 'User');
+const uname = id => S.users[id]?.name || (S.missing.has(id) ? 'Former member' : '…');
 async function ensureUsers(ids) {
-  const miss = [...new Set(ids)].filter(id => id && !S.users[id] && !S.pending.has(id));
+  const now = Date.now();
+  const miss = [...new Set(ids)].filter(id => id && !S.users[id] && !S.pending.has(id) && !S.missing.has(id) && !((S.retryAt[id] || 0) > now));
   if (!miss.length) return;
   miss.forEach(id => S.pending.add(id));
-  await Promise.all(miss.map(async id => { try { const d = await getDoc(doc(db, 'users', id)); if (d.exists()) S.users[id] = { id, ...d.data() }; } catch (e) { } }));
+  await Promise.all(miss.map(async id => {
+    try {
+      const d = await getDoc(doc(db, 'users', id));
+      if (d.exists()) { const u = clean('users', d.id, d.data()); if (u) S.users[id] = u; }
+      else S.missing.add(id);
+    } catch (e) { S.retryAt[id] = Date.now() + 30000; }   // wait 30 s before retrying (prevents a read loop)
+    finally { S.pending.delete(id); }
+  }));
   refresh();
 }
 
@@ -174,6 +238,7 @@ function render() {
   if (!configured) return;
   if (!S.authReady) { app.innerHTML = `<div class="center"><img src="icons/icon-192.png" width="96"><div class="spin"></div></div>`; return; }
   if (!S.user) { app.innerHTML = authView(); return; }
+  if (REQUIRE_VERIFIED && !S.user.emailVerified) { app.innerHTML = verifyView(); return; }
   if (!S.profileLoaded) { app.innerHTML = `<div class="center"><div class="spin"></div><p class="muted">Loading…</p></div>`; return; }
   if (!S.me) { app.innerHTML = `<header class="top"><img class="logo" src="icons/mark.png"><div class="n"><b>Welcome to TaskSetu</b><small>Last step: create your profile</small></div></header><main>${profileView(true)}</main>`; return; }
   const pj = localStorage.getItem('ts_join');
@@ -188,7 +253,7 @@ function render() {
 function header() {
   const n = unread();
   return `<header class="top"><img class="logo" src="icons/mark.png" alt="" onclick="App.go('home')">
-  <div class="n"><b>${esc(S.me.name)}</b><small>ID: ${esc(S.me.shortId)}</small></div>
+  <div class="n"><small>Welcome,</small><b>${esc(S.me.name)}</b></div>
   <button class="bell" onclick="App.go('notes')" aria-label="Notifications">🔔<i id="badge" ${n ? '' : 'hidden'}>${n}</i></button>
   <img class="av" src="${pic(S.me.photo)}" onclick="App.go('profile')" alt=""></header>`;
 }
@@ -211,7 +276,7 @@ function authView() {
   const hero = `<div class="hero"><img src="icons/icon-512.png" alt="TaskSetu"><p class="muted">Official Task Assignment &amp; Tracking</p></div>`;
   if (v === 'signup') return hero + `<main><div class="card"><h2>Create Account</h2><p class="muted">One-time sign up. Use your official email.</p>
     <label>Email <span class="req">*</span></label><input id="em" type="email" inputmode="email" autocomplete="email" placeholder="name@hpcl.in">
-    <label>Create password <span class="req">*</span></label>${pwField('pw', 'Minimum 6 characters', 'new-password')}
+    <label>Create password <span class="req">*</span></label>${pwField('pw', 'Minimum 8 characters', 'new-password')}
     <label>Confirm password <span class="req">*</span></label>${pwField('pw2', 'Re-enter password', 'new-password')}
     <button class="b full" id="sbtn" onclick="App.signup()">Create Account</button>
     <p class="muted" style="text-align:center">Already registered? <button class="link" onclick="App.authView('login')">Login</button></p></div>${installHint()}</main>`;
@@ -226,6 +291,16 @@ function authView() {
     <button class="b full" id="lbtn" onclick="App.login()">Login</button>
     <div class="row" style="justify-content:space-between"><button class="link" onclick="App.authView('forgot')">Forgot password?</button>
     <button class="link" onclick="App.authView('signup')">New user? Sign up</button></div></div>${installHint()}</main>`;
+}
+
+function verifyView() {
+  return `<div class="hero"><img src="icons/icon-512.png" alt="TaskSetu"><p class="muted">Official Task Assignment &amp; Tracking</p></div><main><div class="card">
+  <h2>📧 Verify your email</h2>
+  <p>We sent a verification link to <b>${esc(S.user.email)}</b>. Open that email, tap the link, then come back and tap <b>I have verified</b>.</p>
+  <p class="muted">Not received in 5 minutes? Check Junk / Quarantine. The email comes from <b>noreply@tasksetu-7bdad.firebaseapp.com</b>.</p>
+  <button class="b full" id="vbtn" onclick="App.checkVerified()">I have verified</button>
+  <div class="grid2" style="margin-top:4px"><button class="b s" id="vres" onclick="App.resendVerify()">Resend email</button><button class="b s" onclick="App.logout(true)">Logout</button></div>
+  </div></main>`;
 }
 
 /* ============ task filters ============ */
@@ -258,21 +333,52 @@ const sortTasks = l => l.slice().sort((a, b) => {
 function home() {
   const notifBanner = (!('Notification' in window) || Notification.permission !== 'granted')
     ? `<div class="banner">🔔 <div class="f" style="flex:1">${isIOS && !standalone() ? 'Install the app (Share → Add to Home Screen) to get notifications.' : 'Turn on notifications to get task alerts.'}</div>${isIOS && !standalone() ? '' : `<button class="b sm" onclick="App.enablePush()">Enable</button>`}</div>` : '';
-  const od = count('overdue');
-  return `${notifBanner}${installHint()}
+  const od = count('overdue'), act = S.announcements.filter(annActive);
+  const annTop = act.length ? `<div class="annstrip">
+    <div class="row"><b class="f">📢 Announcements</b>${act.length > 2 ? `<button class="link" style="padding:0" onclick="App.go('announcements')">View all (${act.length})</button>` : `<button class="link" style="padding:0" onclick="App.go('announcements')">Open</button>`}</div>
+    ${act.slice(0, 2).map(a => `<div class="annmini" onclick="App.go('announcements')"><b>${esc(a.title)}</b><span>${esc(a.groupName || '')}${annExp(a) ? ' · till ' + fmtD(annExp(a)) : ''}</span></div>`).join('')}</div>` : '';
+  return `${annTop}${notifBanner}${installHint()}
   <div class="tiles">
     <div class="tile t-pend" onclick="App.go('list/pending')"><div class="ic">⏳</div><div><b>${count('pending')}</b><span>My Pending</span></div></div>
     <div class="tile t-rev" onclick="App.go('list/review')"><div class="ic">🔍</div><div><b>${count('review')}</b><span>To Review</span></div></div>
     <div class="tile t-asg" onclick="App.go('list/assigned')"><div class="ic">📤</div><div><b>${count('assigned')}</b><span>Assigned by Me</span></div></div>
     <div class="tile t-done" onclick="App.go('list/completed')"><div class="ic">✅</div><div><b>${count('completed')}</b><span>Completed</span></div></div></div>
   ${od ? `<div class="banner" style="cursor:pointer;background:#fdf0ef;border-color:#efb1ac;color:#8c1d1d" onclick="App.go('list/overdue')">⚠️ <b>${od}</b> task(s) overdue – tap to view</div>` : ''}
-  <div class="quick"><button class="b" onclick="App.go('search')">📝 Assign Task</button><button class="b o" onclick="App.go('assign/${me()}')">🙋 Self Task</button><button class="b o" onclick="App.go('newgroup')">👥 New Group</button></div>
-  ${(() => { const act = S.announcements.filter(annActive); return `<div class="tile t-ann" style="margin-top:10px" onclick="App.go('announcements')"><div class="ic">📢</div><div style="min-width:0;flex:1"><b>${act.length}</b><span>Announcements</span>${act[0] ? `<div class="latest">${esc(act[0].title)}</div>` : ''}</div></div>`; })()}
-  <h3>My Groups (${S.groups.length})</h3>
-  <div class="tiles g3">${S.groups.map(g => {
-    const open = S.tasks.filter(t => t.groupId === g.id && t.status !== 'Completed').length;
-    return `<div class="gt" onclick="App.go('group/${g.id}')"><img src="${gpic(g.photo)}" alt=""><b>${esc(g.name)}</b><small>${g.members.length} members${open ? ' · ' + open + ' open' : ''}</small></div>`;
-  }).join('')}<div class="gt add" onclick="App.go('newgroup')">＋<small>New Group</small></div></div>`;
+  <div class="quick"><button class="b" onclick="App.go('search')">📝 Assign Task</button><button class="b o" onclick="App.go('assign/${sid(me())}')">🙋 Self Task</button></div>
+  ${groupsBlock()}`;
+}
+/* ---- My Groups: rows, sort, pin, favourite ---- */
+const GSORT = { recent: 'Recent activity', az: 'Name A–Z', za: 'Name Z–A', new: 'Newest first', old: 'Oldest first' };
+const gActivity = g => Math.max(g.createdAt || 0,
+  ...S.tasks.filter(t => t.groupId === g.id).map(t => t.updatedAt || t.createdAt || 0),
+  ...S.announcements.filter(a => a.groupId === g.id).map(a => a.editedAt || a.at || 0));
+const pinned = () => sids(S.me?.pinnedGroups), favs = () => sids(S.me?.favGroups);
+function sortedGroups() {
+  const mode = localStorage.getItem('ts_gsort') || 'recent', only = S.gfav, pin = pinned(), fav = favs();
+  let l = S.groups.slice(); if (only) l = l.filter(g => fav.includes(g.id));
+  const cmp = { recent: (a, b) => gActivity(b) - gActivity(a), az: (a, b) => a.name.localeCompare(b.name), za: (a, b) => b.name.localeCompare(a.name),
+    new: (a, b) => (b.createdAt || 0) - (a.createdAt || 0), old: (a, b) => (a.createdAt || 0) - (b.createdAt || 0) }[mode] || (() => 0);
+  return l.sort((a, b) => (pin.includes(b.id) - pin.includes(a.id)) || cmp(a, b));
+}
+function groupsBlock() {
+  const mode = localStorage.getItem('ts_gsort') || 'recent', l = sortedGroups(), pin = pinned(), fav = favs();
+  return `<div class="row ghead"><h3 class="f">My Groups (${S.groups.length})</h3><button class="b o sm" onclick="App.go('newgroup')">＋ New</button></div>
+  ${S.groups.length ? `<div class="row gctl"><select onchange="App.gsort(this.value)">${Object.entries(GSORT).map(([k, v]) => `<option value="${k}" ${k === mode ? 'selected' : ''}>↕ ${v}</option>`).join('')}</select>
+   <span class="chip ${S.gfav ? '' : 'on'}" onclick="App.gfavOnly(false)">All</span><span class="chip ${S.gfav ? 'on' : ''}" onclick="App.gfavOnly(true)">★ Favourites</span></div>` : ''}
+  <div class="glist">${l.map(g => {
+    const open = S.tasks.filter(t => t.groupId === g.id && t.status !== 'Completed').length, act = gActivity(g);
+    return `<div class="grow" onclick="App.go('group/${sid(g.id)}')"><img src="${gpic(g.photo)}" alt="">
+     <div class="f"><b>${pin.includes(g.id) ? '📌 ' : ''}${esc(g.name)}${fav.includes(g.id) ? ' <span class="star">★</span>' : ''}</b>
+     <small>${g.members.length} member${g.members.length === 1 ? '' : 's'}${open ? ' · ' + open + ' open' : ''}${act ? ' · ' + ago(act) : ''}</small></div>
+     <button class="dots" aria-label="Options" onclick="event.stopPropagation();App.gmenu('${sid(g.id)}')">⋮</button></div>`;
+  }).join('') || `<div class="empty">${S.gfav ? 'No favourite groups yet. Tap ⋮ on a group → Add to favourites.' : 'No groups yet. Tap ＋ New to create one.'}</div>`}</div>`;
+}
+function sheet(title, items) {
+  document.querySelector('.sheetbg')?.remove();
+  const bg = document.createElement('div'); bg.className = 'sheetbg';
+  bg.innerHTML = `<div class="sheet"><div class="sh-t">${esc(title)}</div>${items.map((it, i) => `<button data-i="${i}" class="${it.danger ? 'danger' : ''}">${esc(it.label)}</button>`).join('')}<button data-i="x" class="cancel">Cancel</button></div>`;
+  bg.onclick = e => { const i = e.target.dataset?.i; if (e.target === bg || i === 'x') return bg.remove(); if (i !== undefined) { bg.remove(); items[+i].run(); } };
+  document.body.appendChild(bg);
 }
 function taskCard(t, opt = {}) {
   const self = isSelf(t), mine = t.by === me();
@@ -285,9 +391,9 @@ function taskCard(t, opt = {}) {
   <div class="meta">${who}${t.target ? `<br>Target date: <b>${fmtD(t.target)}</b>${isOverdue(t) ? ' <span class="badge st-Overdue">Overdue</span>' : ''}` : ''}${t.groupName ? `<br>Group: ${esc(t.groupName)}` : ''}</div>${remind}</div>`;
 }
 function list(k) {
-  const f = F[k] || F.pending, l = sortTasks(S.tasks.filter(f[0]));
-  return back() + `<div class="row"><h3 class="f">${f[1]} (${l.length})</h3>${l.length ? `<button class="b s sm" onclick="App.quickExport('${k}','xlsx')">⬇ Excel</button> <button class="b s sm" onclick="App.quickExport('${k}','pdf')">⬇ PDF</button>` : ''}</div>
-  ${l.map(t => taskCard(t, { remind: k === 'assigned' || k === 'overdue' })).join('') || '<div class="empty">No tasks here 👍</div>'}`;
+  const key = F[k] ? k : 'pending', f = F[key], l = sortTasks(S.tasks.filter(f[0]));
+  return back() + `<div class="row"><h3 class="f">${f[1]} (${l.length})</h3>${l.length ? `<button class="b s sm" onclick="App.quickExport('${key}','xlsx')">⬇ Excel</button> <button class="b s sm" onclick="App.quickExport('${key}','pdf')">⬇ PDF</button>` : ''}</div>
+  ${l.map(t => taskCard(t, { remind: key === 'assigned' || key === 'overdue' })).join('') || '<div class="empty">No tasks here 👍</div>'}`;
 }
 
 /* ============ task detail ============ */
@@ -309,7 +415,7 @@ function task(id) {
 
   if (t.to === me() && (t.status === 'Pending' || t.status === 'Redo'))
     h += `<div class="card"><h3 style="margin-top:0">${self ? '✅ Mark as Completed' : '✅ Submit as Completed'}</h3>
-    <label>Completion details</label><textarea id="rem" placeholder="What was done, remarks…"></textarea>
+    <label>Completion details</label><textarea id="rem" maxlength="1800" placeholder="What was done, remarks…"></textarea>
     <label>Attach files (PDF, photo, Word, Excel)</label><input type="file" id="fl" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.doc,.docx,.xls,.xlsx">
     <p class="muted">Photos are compressed automatically. Other files up to 700 KB each.</p>
     <button class="b ok full" id="sb" onclick="App.submit('${t.id}')">${self ? 'Mark Completed' : 'Submit for Review'}</button></div>`;
@@ -319,9 +425,9 @@ function task(id) {
     h += `<div class="card"><h3 style="margin-top:0">🔍 Review</h3>
     <div class="rtiles"><div class="rt done ${m === 'done' ? 'on' : ''}" onclick="App.reviewMode('done')"><span>✔</span>Done</div>
     <div class="rt redo ${m === 'redo' ? 'on' : ''}" onclick="App.reviewMode('redo')"><span>↺</span>Re-Do</div></div>
-    ${m === 'done' ? `<label>Remarks (optional)</label><textarea id="rv" placeholder="e.g. Good work"></textarea>
+    ${m === 'done' ? `<label>Remarks (optional)</label><textarea id="rv" maxlength="1800" placeholder="e.g. Good work"></textarea>
       <button class="b ok full" id="rvb" onclick="App.review('${t.id}',true)">Submit – Mark as Done</button>` : ''}
-    ${m === 'redo' ? `<label>Re-do notes <span class="req">*</span></label><textarea id="rv" placeholder="What needs to be corrected"></textarea>
+    ${m === 'redo' ? `<label>Re-do notes <span class="req">*</span></label><textarea id="rv" maxlength="1800" placeholder="What needs to be corrected"></textarea>
       <label>New target date (optional)</label><input type="date" id="rtg" min="${todayStr()}" value="${t.target && t.target >= todayStr() ? t.target : ''}">
       <button class="b no full" id="rvb" onclick="App.review('${t.id}',false)">Submit – Send for Re-Do</button>` : ''}</div>`;
   }
@@ -354,7 +460,7 @@ function assign(to, gid) {
   return back() + `<div class="card"><h2>${self ? '🙋 New Self Task' : '📝 Assign New Task'}</h2>
   <div class="row" style="margin-top:6px"><img class="av sm" src="${pic(S.users[to]?.photo)}"><div class="f"><b>${self ? 'Myself' : esc(uname(to))}</b><div class="muted">${esc(S.users[to]?.shortId || '')}${g ? ' · Group: ' + esc(g.name) : ''}</div></div></div>
   <label>Task title <span class="req">*</span></label><input id="tt" maxlength="120" placeholder="e.g. Submit hydrant line test report">
-  <label>Task details</label><textarea id="td" placeholder="Scope, instructions, references…"></textarea>
+  <label>Task details</label><textarea id="td" maxlength="5000" placeholder="Scope, instructions, references…"></textarea>
   <label>Target date (optional)</label><input type="date" id="tg" min="${todayStr()}">
   <button class="b full" id="ab" onclick="App.assign('${to}','${gid || ''}')">${self ? 'Create Self Task' : 'Assign Task & Notify'}</button></div>`;
 }
@@ -402,13 +508,13 @@ function group(id) {
    <div class="tile mini t-pend" onclick="App.gfilter('${id}','status','open')"><b>${c('open')}</b><span>Open</span></div>
    <div class="tile mini t-rev" onclick="App.gfilter('${id}','status','Submitted')"><b>${c('Submitted')}</b><span>Under Review</span></div>
    <div class="tile mini t-done" onclick="App.gfilter('${id}','status','Completed')"><b>${c('Completed')}</b><span>Completed</span></div></div>
-  <h3>Members – tap Assign to give a task</h3>
-  ${g.members.map(m => `<div class="card row" style="padding:10px 12px"><img class="av sm" style="cursor:pointer" src="${pic(S.users[m]?.photo)}" onclick="App.go('member/${m}')"><div class="f" style="cursor:pointer" onclick="App.go('member/${m}')"><b>${m === me() ? 'You' : esc(uname(m))}</b> ${m === g.admin ? '<span class="badge st-Admin">Owner</span>' : isCoAdmin(g, m) ? '<span class="badge st-Admin">Admin</span>' : ''}<div class="muted">${esc(S.users[m]?.shortId || '')}</div></div>
-   <button class="b sm" onclick="App.go('assign/${m}/${g.id}')">${m === me() ? 'Self' : 'Assign'}</button>${adm && m !== g.admin ? ` <button class="b s sm" onclick="App.toggleAdmin('${g.id}','${m}')">${isCoAdmin(g, m) ? '−Admin' : '+Admin'}</button>` : ''}${adm && m !== me() && m !== g.admin ? ` <button class="b s sm" title="Remove" onclick="App.removeMember('${g.id}','${m}')">✕</button>` : ''}</div>`).join('')}
+  <h3>Members (${g.members.length})</h3><p class="muted" style="margin:-4px 2px 4px">Tap a name for profile${adm ? ', admin rights or removal' : ''}.</p>
+  ${g.members.map(m => `<div class="card row" style="padding:10px 12px"><img class="av sm" style="cursor:pointer" src="${pic(S.users[m]?.photo)}" onclick="App.go('member/${m}/${g.id}')"><div class="f" style="cursor:pointer" onclick="App.go('member/${m}/${g.id}')"><b>${m === me() ? 'You' : esc(uname(m))}</b> ${m === g.admin ? '<span class="badge st-Admin">Owner</span>' : isCoAdmin(g, m) ? '<span class="badge st-Admin">Admin</span>' : ''}<div class="muted">${esc(S.users[m]?.designation || S.users[m]?.shortId || '')}</div></div>
+   <button class="b sm" onclick="App.go('assign/${m}/${g.id}')">${m === me() ? 'Self' : 'Assign'}</button></div>`).join('')}
   <div class="row"><h3 class="f">📢 Announcements</h3>${adm ? `<button class="b sm" onclick="App.go('announcement/${g.id}')">+ New</button>` : ''}</div>
   ${S.announcements.filter(a => a.groupId === g.id && annActive(a)).map(annCard).join('') || '<p class="muted">No active announcements</p>'}
   <div class="row"><h3 class="f">Group Tasks (${shown.length})</h3>${shown.length ? `<button class="b s sm" onclick="App.groupExport('${g.id}')">⬇ Export</button>` : ''}</div>
-  ${adm ? `<select onchange="App.gfilter('${id}','member',this.value)"><option value="">👥 All members</option>${g.members.map(m => `<option value="${m}" ${gf.member === m ? 'selected' : ''}>${esc(m === me() ? 'You' : uname(m))}</option>`).join('')}</select>` : '<p class="muted">You see tasks you assigned or received. Admin sees all group tasks.</p>'}
+  ${adm ? `<select onchange="App.gfilter('${id}','member',this.value)"><option value="">👥 All members</option>${g.members.map(m => `<option value="${m}" ${gf.member === m ? 'selected' : ''}>${esc(m === me() ? 'You' : uname(m))}</option>`).join('')}</select>` : '<p class="muted">You see tasks you assigned or received. Admins see group tasks created while they were admin.</p>'}
   <div class="sel" style="margin:8px 0">${chip('open', 'Open')}${chip('Submitted', 'Under Review')}${chip('Completed', 'Completed')}${chip('', 'All')}</div>
   ${shown.map(taskCard).join('') || '<div class="empty">No tasks</div>'}`;
 }
@@ -420,12 +526,21 @@ function join(code) {
 }
 
 /* ============ member profile & announcements ============ */
-function member(id) {
+function member(id, gid) {
   const u = S.users[id];
   if (!u) { ensureUsers([id]); return back() + '<div class="empty">Loading profile…</div>'; }
-  return back() + `<div class="card" style="text-align:center"><img class="av big" style="width:120px;height:120px;cursor:pointer;border-color:#e2e7f0" src="${pic(u.photo)}" onclick="App.photo('u','${id}')">
-  <h2 style="margin-top:10px">${esc(u.name)}</h2><p class="muted" style="line-height:1.7">${u.designation ? esc(u.designation) + '<br>' : ''}User ID: <b>${esc(u.shortId || '')}</b></p>
-  ${id !== me() ? `<button class="b" onclick="App.go('assign/${id}')">📝 Assign Task</button>` : ''}</div>`;
+  const g = gid ? S.groups.find(x => x.id === gid) : null, adm = isAdmin(g), owner = g && g.admin === id, co = isCoAdmin(g, id);
+  const role = !g ? '' : owner ? '<span class="badge st-Admin">Group owner</span>' : co ? '<span class="badge st-Admin">Group admin</span>' : '<span class="badge st-Self">Member</span>';
+  const canManage = g && adm && !owner && id !== me();
+  return back() + `<div class="card" style="text-align:center"><img class="av big" style="width:120px;height:120px;cursor:pointer;border-color:#e2e7f0" src="${pic(u.photo)}" onclick="App.photo('u','${sid(id)}')">
+  <h2 style="margin-top:10px">${esc(u.name)}</h2><p class="muted" style="line-height:1.7">${u.designation ? esc(u.designation) + '<br>' : ''}User ID: <b>${esc(u.shortId || '')}</b>${g ? '<br>' + esc(g.name) + ' · ' + role : ''}</p></div>
+  <div class="mact">
+   ${id !== me() ? `<button class="b full" onclick="App.go('assign/${sid(id)}${g ? '/' + sid(g.id) : ''}')">📝 Assign Task</button>` : ''}
+   ${canManage ? `<button class="b o full" onclick="App.toggleAdmin('${sid(g.id)}','${sid(id)}')">${co ? '⬇ Remove as admin' : '⭐ Make group admin'}</button>
+   <button class="b full danger-o" onclick="App.removeMember('${sid(g.id)}','${sid(id)}')">🚫 Remove from group</button>` : ''}
+     ${g && g.admin === me() && id !== me() ? `<button class="b s full" onclick="App.transferOwner('${sid(g.id)}','${sid(id)}')">👑 Make group owner (hand over)</button>` : ''}
+     ${g && owner && adm && id !== me() ? '<p class="muted" style="text-align:center">The group owner cannot be removed. Only the owner can hand over ownership.</p>' : ''}
+  </div>`;
 }
 function annCard(a) {
   const g = S.groups.find(x => x.id === a.groupId), adm = isAdmin(g), act = annActive(a), exp = annExp(a);
@@ -435,7 +550,7 @@ function annCard(a) {
   <div class="row" style="align-items:flex-start"><b class="f" style="font-size:15.5px">${esc(a.title)}</b>${state}</div>
   <div class="desc" style="margin:6px 0">${esc(a.body)}</div>
   <div class="muted">${esc(a.groupName || '')} · ${esc(uname(a.by))} · ${fmt(a.at)}${a.editedAt ? ' · edited' : ''}</div>
-  ${adm && !a.cancelled ? `<div class="cardact" style="justify-content:flex-end;gap:8px"><button class="b s sm" onclick="App.go('announcement/${a.groupId}/${a.id}')">✏️ Edit</button><button class="b s sm" style="color:#9b1c1c" onclick="App.cancelAnn('${a.id}')">✕ Cancel</button></div>` : ''}</div>`;
+  ${adm && !a.cancelled ? `<div class="cardact" style="justify-content:flex-end;gap:8px"><button class="b s sm" onclick="App.go('announcement/${a.groupId}/${a.id}')">✏️ Edit</button>${act ? `<button class="b s sm" style="color:#9b1c1c" onclick="App.cancelAnn('${a.id}')">✕ Cancel</button>` : ''}</div>` : ''}</div>`;
 }
 function announcement(gid, annId) {
   const a = annId ? S.announcements.find(x => x.id === annId) : null;
@@ -447,7 +562,7 @@ function announcement(gid, annId) {
   <label>Group</label>${a ? `<input value="${esc(a.groupName)}" readonly style="background:#f3f5f9">`
     : `<select id="an-group">${ags.map(g => `<option value="${g.id}" ${g.id === sel ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>`}
   <label>Title <span class="req">*</span></label><input id="an-title" maxlength="120" value="${esc(a?.title || '')}" placeholder="e.g. Safety meeting tomorrow">
-  <label>Description <span class="req">*</span></label><textarea id="an-body" placeholder="Details of the notice…">${esc(a?.body || '')}</textarea>
+  <label>Description <span class="req">*</span></label><textarea id="an-body" maxlength="5000" placeholder="Details of the notice…">${esc(a?.body || '')}</textarea>
   <label>Visible till (optional)</label><input id="an-date" type="date" min="${todayStr()}" value="${esc(a ? annExp(a) : '')}">
   <p class="muted">After this date the notice hides automatically. Leave blank to keep it until you cancel it.</p>
   ${a ? '<label class="chk"><input type="checkbox" id="an-notify"> Notify members about this update</label>' : ''}
@@ -478,7 +593,7 @@ function renderSugg(list, q, loading, invitePhone) {
   const box = $('#sugg'); if (!box) return;
   const rows = list.slice(0, 12).map(u => `<div class="row sug" onclick="App.go('assign/${u.id}')"><img class="av sm" src="${pic(u.photo)}"><div class="f"><b>${hl(u.name, q)}</b>
     <div class="muted">${hl(u.phone || '', q.replace(/\D/g, '') || '§')} ${u.designation ? '· ' + esc(u.designation) : ''} · ${esc(u.shortId || '')}</div></div><span class="b sm">Assign</span></div>`).join('');
-  const inv = invitePhone ? `<div class="banner info" style="margin-top:8px">📨 <div class="f" style="flex:1">${esc(invitePhone)} is not on TaskSetu yet.</div><button class="b w sm" onclick="App.invite('${invitePhone}')">Invite</button></div>` : '';
+  const inv = invitePhone ? `<div class="banner info" style="margin-top:8px">📨 <div class="f" style="flex:1">${esc(invitePhone)} is not on TaskSetu yet.</div><button class="b w sm" onclick="App.invite('${sid(invitePhone)}')">Invite</button></div>` : '';
   box.innerHTML = rows + (loading ? '<div class="muted" style="padding:8px 4px">Searching…</div>' : (!list.length && !inv ? '<div class="muted" style="padding:8px 4px">No match. Name search matches the start of the name (e.g. "Ravi").</div>' : '')) + inv;
 }
 function localMatch(q) {
@@ -489,13 +604,13 @@ async function findUsers(q) {
   q = q.trim(); if (!q) return [];
   const c = collection(db, 'users'), d = q.replace(/\D/g, ''), qs = [];
   const range = (f, v) => query(c, where(f, '>=', v), where(f, '<=', v + '\uf8ff'), limit(10));
-  if (/^U[A-Z0-9]{7}$/i.test(q)) qs.push(query(c, where('shortId', '==', q.toUpperCase())));
+  if (/^U[A-Z0-9]{7}$/i.test(q)) qs.push(query(c, where('shortId', '==', q.toUpperCase()), limit(5)));
   if (/^\+?[\d\s-]+$/.test(q) && d.length >= 3) qs.push(range('phone', d.length > 10 ? d.slice(-10) : d));
   else if (q.includes('@')) qs.push(range('emailLower', q.toLowerCase()));
   else qs.push(range('nameLower', q.toLowerCase()));
   const snaps = await Promise.all(qs.map(x => getDocs(x).catch(() => null)));
   const out = new Map();
-  snaps.forEach(s => s && s.docs.forEach(x => out.set(x.id, { id: x.id, ...x.data() })));
+  snaps.forEach(s => s && s.docs.forEach(x => { const u = clean('users', x.id, x.data()); if (u) out.set(x.id, u); }));
   return [...out.values()];
 }
 
@@ -569,15 +684,36 @@ function reportTasks() {
   l = l.filter(t => (t.createdAt || 0) >= fromMs && (t.createdAt || 0) <= toMs);
   return sortTasks(l);
 }
-function reports() {
+function reportsAnn() {
+  const f = S.raf, opt = (v, l2, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(l2)}</option>`;
+  const fromMs = f.from ? new Date(f.from + 'T00:00:00').getTime() : 0, toMs = f.to ? new Date(f.to + 'T23:59:59').getTime() : Infinity;
+  const st = a => a.cancelled ? 'cancelled' : annActive(a) ? 'active' : 'expired';
+  const l = S.announcements.filter(a => (!a.cancelled || isAdmin(S.groups.find(g => g.id === a.groupId))) && (!f.scope || a.groupId === f.scope) && (!f.status || st(a) === f.status) && (a.at || 0) >= fromMs && (a.at || 0) <= toMs);
+  return `<div class="card">
+  <div class="filters">
+   <div><label>Group</label><select onchange="App.rafilter('scope',this.value)">${opt('', 'All groups', f.scope)}${S.groups.map(x => opt(x.id, x.name, f.scope)).join('')}</select></div>
+   <div><label>Status</label><select onchange="App.rafilter('status',this.value)">${opt('', 'All', f.status)}${opt('active', 'Active', f.status)}${opt('expired', 'Expired', f.status)}${opt('cancelled', 'Cancelled', f.status)}</select></div></div>
+  <div class="daterow">
+   <div><label>Published from</label><input type="date" value="${esc(f.from)}" onchange="App.rafilter('from',this.value)"></div>
+   <div><label>Published to</label><input type="date" value="${esc(f.to)}" onchange="App.rafilter('to',this.value)"></div></div>
+  <div class="sumrow"><span class="badge st-Self">Total ${l.length}</span><span class="badge st-Submitted">Active ${l.filter(a => st(a) === 'active').length}</span><span class="badge st-Self">Expired ${l.filter(a => st(a) === 'expired').length}</span><span class="badge st-Redo">Cancelled ${l.filter(a => st(a) === 'cancelled').length}</span></div>
+  <button class="b ok full" style="margin-top:10px" onclick="App.exportAnn()" ${l.length ? '' : 'disabled'}>⬇ Excel</button></div>
+  ${l.map(annCard).join('') || '<div class="empty">No announcements match the filters</div>'}`;
+}
+function reports(mode) {
+  const seg = `<div class="seg"><button class="${mode === 'ann' ? '' : 'on'}" onclick="App.go('reports')">📋 Tasks</button><button class="${mode === 'ann' ? 'on' : ''}" onclick="App.go('reports/ann')">📢 Announcements</button></div>`;
+  if (mode === 'ann') { preloadExport(); return `<h2 style="margin:4px 2px 0">📊 Reports</h2>${seg}${reportsAnn()}`; }
+  return `<h2 style="margin:4px 2px 0">📊 Reports</h2>${seg}` + reportsTasks();
+}
+function reportsTasks() {
   preloadExport();
   const f = S.rf, l = reportTasks();
   const g = S.groups.find(x => x.id === f.scope);
   const memberIds = g ? (isAdmin(g) ? g.members : [...new Set(S.tasks.filter(t => t.groupId === g.id).flatMap(t => [t.by, t.to]))])
     : [...new Set(S.tasks.flatMap(t => [t.by, t.to]))];
-  const opt = (v, l2, cur) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${esc(l2)}</option>`;
+  const opt = (v, l2, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(l2)}</option>`;
   const c = st => l.filter(t => t.status === st).length;
-  return `<div class="card"><h2>📊 Reports & Export</h2>
+  return `<div class="card">
   <div class="filters">
    <div><label>Group</label><select onchange="App.rfilter('scope',this.value)">${opt('all', 'All tasks', f.scope)}${opt('personal', 'Without group', f.scope)}${S.groups.map(x => opt(x.id, x.name + (isAdmin(x) ? ' (Admin)' : ''), f.scope)).join('')}</select></div>
    <div><label>Member</label><select onchange="App.rfilter('member',this.value)">${opt('', 'All members', f.member)}${memberIds.map(m => opt(m, m === me() ? 'You' : uname(m), f.member)).join('')}</select></div>
@@ -585,8 +721,8 @@ function reports() {
    <div><label>Type</label><select onchange="App.rfilter('role',this.value)">${opt('', 'All', f.role)}${opt('toMe', 'Assigned to me', f.role)}${opt('byMe', 'Assigned by me', f.role)}${opt('self', 'Self tasks', f.role)}</select></div>
   </div>
   <div class="daterow">
-   <div><label>Created from</label><input type="date" value="${f.from}" onchange="App.rfilter('from',this.value)"></div>
-   <div><label>Created to</label><input type="date" value="${f.to}" onchange="App.rfilter('to',this.value)"></div></div>
+   <div><label>Created from</label><input type="date" value="${esc(f.from)}" onchange="App.rfilter('from',this.value)"></div>
+   <div><label>Created to</label><input type="date" value="${esc(f.to)}" onchange="App.rfilter('to',this.value)"></div></div>
   ${g && !isAdmin(g) ? '<p class="muted">Only the group admin sees every member’s tasks.</p>' : ''}
   <div class="sumrow"><span class="badge st-Self">Total ${l.length}</span><span class="badge st-Pending">Pending ${c('Pending') + c('Redo')}</span><span class="badge st-Submitted">Review ${c('Submitted')}</span><span class="badge st-Completed">Done ${c('Completed')}</span><span class="badge st-Overdue">Overdue ${l.filter(isOverdue).length}</span></div>
   <div class="grid2" style="margin-top:6px"><button class="b ok" onclick="App.exportX('xlsx')" ${l.length ? '' : 'disabled'}>⬇ Excel</button><button class="b no" onclick="App.exportX('pdf')" ${l.length ? '' : 'disabled'}>⬇ PDF</button></div>
@@ -600,12 +736,15 @@ const CDN = {
   jspdf: 'https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js',
   autotable: 'https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.2/dist/jspdf.plugin.autotable.min.js'
 };
-const loadScript = src => new Promise((res, rej) => {
+// v3.4: if the 3 files are uploaded to the lib/ folder on GitHub, they load from there (no CDN needed)
+const LOCAL = { xlsx: 'lib/xlsx.full.min.js', jspdf: 'lib/jspdf.umd.min.js', autotable: 'lib/jspdf.plugin.autotable.min.js' };
+const loadOne = src => new Promise((res, rej) => {
   const ex = document.querySelector(`script[src="${src}"]`);
-  if (ex) { ex.dataset.ok ? res() : ex.addEventListener('load', res); return; }
-  const s = document.createElement('script'); s.src = src; s.onload = () => { s.dataset.ok = 1; res(); }; s.onerror = () => rej(new Error('Could not load export tool. Check internet.')); document.head.appendChild(s);
+  if (ex) { ex.dataset.ok ? res() : (ex.addEventListener('load', res), ex.addEventListener('error', rej)); return; }
+  const s = document.createElement('script'); s.src = src; s.onload = () => { s.dataset.ok = 1; res(); }; s.onerror = () => { s.remove(); rej(new Error('load')); }; document.head.appendChild(s);
 });
-const loadExportLibs = () => Promise.all([loadScript(CDN.xlsx), loadScript(CDN.jspdf).then(() => loadScript(CDN.autotable))]);
+const loadScript = k => loadOne(LOCAL[k]).catch(() => loadOne(CDN[k])).catch(() => { throw new Error('Could not load export tool. Check internet.'); });
+const loadExportLibs = () => Promise.all([loadScript('xlsx'), loadScript('jspdf').then(() => loadScript('autotable'))]);
 function preloadExport() { loadExportLibs().catch(() => { }); }
 function rowsFor(list) {
   return list.map((t, i) => {
@@ -681,34 +820,43 @@ function profileView(first) {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
   return `<div class="card" style="text-align:center"><img id="pprev" class="av big" style="border-color:#e2e7f0" src="${pic(S.tmpPhoto || m.photo)}">
   <label style="text-align:left">Profile picture</label><input type="file" accept="image/*" onchange="App.previewPic(this,'pprev')">
-  ${m.shortId ? `<p>Your Unique User ID: <b style="font-size:18px">${m.shortId}</b> <button class="b s sm" onclick="App.copy('${m.shortId}')">Copy</button></p>` : ''}</div>
+  ${m.shortId ? `<p>Your Unique User ID: <b style="font-size:18px">${m.shortId}</b> <button class="b s sm" onclick="App.copy('${sid(m.shortId)}')">Copy</button></p>` : ''}</div>
   <div class="card"><label>Full name <span class="req">*</span></label><input id="pn" maxlength="60" value="${esc(m.name)}">
   <label>Mobile number <span class="req">*</span></label><input id="ph" type="tel" inputmode="numeric" maxlength="10" placeholder="10-digit mobile" value="${esc(m.phone)}">
   <label>Designation (optional)</label><input id="pd" maxlength="60" value="${esc(m.designation || '')}">
   <label>Email</label><input id="pe" type="email" value="${esc(m.email)}" ${S.user.email ? 'readonly style="background:#f3f5f9"' : ''}>
   <button class="b full" id="psb" onclick="App.saveProfile(${first})">${first ? 'Save & Start' : 'Save Changes'}</button></div>
-  ${first ? '' : `<div class="card"><b>Settings</b>
-  <div style="margin-top:8px">🔔 Notifications: <b>${perm === 'granted' ? (S.pushOn ? 'On (push) ✅' : 'On (in-app only) ⚠️') : perm === 'denied' ? 'Blocked – enable in phone settings' : 'Off'}</b>
-  ${perm !== 'denied' && perm !== 'unsupported' ? ` <button class="b sm" onclick="App.enablePush()">${perm === 'granted' ? 'Re-register' : 'Enable'}</button>` : ''}</div>
-  ${S.pushErr ? `<div class="muted" style="color:#a11a1a">Reason: ${esc(S.pushErr)}</div>` : ''}
+  ${first ? '' : `<details class="card more settings" ${S.setOpen ? 'open' : ''} ontoggle="App.setOpen(this.open)"><summary>⚙️ Settings</summary>
+  <div class="setsec"><b>🔔 Phone notifications</b><div class="row" style="margin-top:6px"><div class="f muted">${perm === 'granted' ? (S.pushOn ? 'On (push) ✅' : 'On (in-app only) ⚠️') : perm === 'denied' ? 'Blocked – enable in phone settings' : 'Off'}</div>
+  ${perm !== 'denied' && perm !== 'unsupported' ? `<button class="b sm" onclick="App.enablePush()">${perm === 'granted' ? 'Re-register' : 'Enable'}</button>` : ''}</div>
+  ${S.pushErr ? `<div class="muted" style="color:#a11a1a">Reason: ${esc(S.pushErr)}</div>` : ''}</div>
   <div class="setrow"><div class="f"><b>📧 Email notifications</b><div class="muted">New tasks, reminders and announcements to ${esc(S.user.email)}</div></div>
    <label class="switch"><input type="checkbox" ${m.emailNotify !== false ? 'checked' : ''} onchange="App.setEmailPref(this.checked)"><span></span></label></div>
-  <label>Change password</label>${pwField('op', 'Current password', 'current-password')}${pwField('np', 'New password (min 6)', 'new-password')}
-  <button class="b s sm" style="margin-top:8px" onclick="App.changePw()">Update Password</button>
-  ${installHint()}<div style="margin-top:12px"><button class="b no sm" onclick="App.logout()">Logout</button></div>
-  <p class="muted">Login: ${esc(S.user.email)} · Version ${APP_VERSION}</p></div>`}`;
+  <div class="setsec"><b>🔑 Change password</b>${pwField('op', 'Current password', 'current-password')}${pwField('np', 'New password (min 8)', 'new-password')}
+  <button class="b s sm" style="margin-top:8px" onclick="App.changePw()">Update Password</button></div>
+  <div class="setsec"><b>💾 Backup</b><div class="muted">Download a copy of everything you can see in TaskSetu: profile, groups, tasks, announcements and notifications. Keep the file safe – it contains official data.</div>
+  <div class="grid2"><button class="b s" onclick="App.backup('json')">⬇ Full backup (JSON)</button><button class="b s" onclick="App.backup('xlsx')">⬇ Tasks (Excel)</button></div></div>
+  ${installHint()}
+  <div class="setsec"><button class="b no sm" onclick="App.logout()">Logout</button></div>
+  <div class="setsec danger-zone"><b>🗑 Delete account</b>
+  ${S.delOpen ? `<div class="muted" style="margin:6px 0">This permanently deletes: your profile and photo, your login, groups you <b>own</b> (with their member lists), tasks you created that are not completed, all your self tasks and their attachments, announcements you posted, and notifications sent to or by you. You will be removed from other groups.<br><br>Kept for others: completed tasks you assigned to someone, and tasks others assigned to you (your name shows as "Former member"). Download a backup first.</div>
+   <label>Your password</label>${pwField('delpw', 'Password', 'current-password')}
+   <label>Type DELETE to confirm</label><input id="delconf" autocomplete="off" placeholder="DELETE">
+   <div class="grid2"><button class="b s" onclick="App.delToggle(false)">Cancel</button><button class="b no" id="delbtn" onclick="App.deleteAccount()">Delete forever</button></div>`
+  : `<div class="row" style="margin-top:6px"><div class="f muted">Permanently remove your account and data.</div><button class="b s sm" style="color:#9b1c1c" onclick="App.delToggle(true)">Delete…</button></div>`}</div>
+  <p class="muted">Login: ${esc(S.user.email)} · Version ${APP_VERSION}</p></details>`}`;
 }
 
 /* ============ notifications ============ */
 function notes() {
   setTimeout(() => S.notes.filter(n => !n.read).forEach(n => updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => { })), 1200);
   return `<div class="row"><h3 class="f">🔔 Notifications</h3>${S.notes.length ? `<button class="b s sm" onclick="App.clearNotes()">Clear all</button>` : ''}</div>
-  ${S.notes.map(n => `<div class="card note ${n.read ? '' : 'unread'}" onclick="App.go('${n.taskId ? 'task/' + n.taskId : n.kind === 'announce' ? 'announcements' : n.groupId ? 'group/' + n.groupId : 'home'}')">
+  ${S.notes.map(n => `<div class="card note ${n.read ? '' : 'unread'}" onclick="App.go('${n.taskId ? 'task/' + sid(n.taskId) : n.kind === 'announce' ? 'announcements' : n.groupId ? 'group/' + sid(n.groupId) : 'home'}')">
   ${esc(n.msg)}<div class="muted">${fmt(n.at)}</div></div>`).join('') || '<div class="empty">No notifications</div>'}`;
 }
 async function notify(to, msg, extra = {}) {
   if (!to || to === me()) return;
-  const ref = await addDoc(collection(db, 'notifications'), { to, from: me(), msg, read: false, at: Date.now(), ...extra });
+  const ref = await addDoc(collection(db, 'notifications'), { to, from: me(), msg: String(msg).slice(0, 400), read: false, at: Date.now(), ...extra });
   sendPush({ noteId: ref.id });
 }
 
@@ -727,28 +875,162 @@ function compressImage(file, max, q) {
 }
 const readData = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
 async function fileToData(f) {
-  if (/^image\//.test(f.type) || /\.(heic|heif)$/i.test(f.name)) {
+  const ext = (f.name.split('.').pop() || '').toLowerCase();
+  const base = (f.name.replace(/\.[^.]*$/, '') || 'file').replace(/[^\w.\- ]+/g, '_').slice(0, 80);
+  if (/^image\//.test(f.type) || /^(heic|heif)$/.test(ext)) {
     let d = await compressImage(f, 1600, 0.72);
     if (d.length > 900000) d = await compressImage(f, 1100, 0.6);
-    return { name: f.name.replace(/\.\w+$/, '') + '.jpg', type: 'image/jpeg', data: d };
+    return { name: base + '.jpg', type: 'image/jpeg', data: d };
   }
+  const mime = FILE_TYPES[ext];
+  if (!mime) throw new Error(`${f.name}: only PDF, photo, Word and Excel files are allowed`);
   if (f.size > 700 * 1024) throw new Error(`${f.name} is larger than 700 KB`);
-  return { name: f.name, type: f.type || 'application/octet-stream', data: await readData(f) };
+  const raw = await readData(f), b64 = String(raw).split(',')[1] || '';
+  if (!b64) throw new Error(`${f.name} is empty`);
+  return { name: base + '.' + MIME_EXT[mime], type: mime, data: `data:${mime};base64,${b64}` };
 }
 async function uniqueId(col, prefix, len) {
   for (let i = 0; i < 5; i++) { const id = prefix + rnd(len); if (!(await getDoc(doc(db, col, id))).exists()) return id; }
   throw new Error('Could not generate ID, please retry');
 }
 async function uniqueShortId() {
-  for (let i = 0; i < 5; i++) { const id = 'U' + rnd(7); if ((await getDocs(query(collection(db, 'users'), where('shortId', '==', id)))).empty) return id; }
+  for (let i = 0; i < 5; i++) { const id = 'U' + rnd(7); if ((await getDocs(query(collection(db, 'users'), where('shortId', '==', id), limit(1)))).empty) return id; }
   throw new Error('Could not generate ID, please retry');
 }
 function busy(id, on) { const b = $('#' + id); if (!b) return; b.disabled = on; if (on) { b.dataset.t = b.textContent; b.textContent = 'Please wait…'; } else if (b.dataset.t) b.textContent = b.dataset.t; }
+// v3.4: remove this phone's offline copy of Firestore data (shared-phone safety), then restart the app
+async function wipeLocal() {
+  try { await terminate(db); await clearIndexedDbPersistence(db); } catch (e) { console.warn('cache clear', e); }
+  location.replace(location.pathname);
+}
 const validEmail = e => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
 
 /* ============ actions ============ */
 window.App = {
   go,
+  async checkVerified() {
+    busy('vbtn', true);
+    try {
+      await S.user.reload(); await S.user.getIdToken(true);
+      const u = auth.currentUser || S.user;
+      if (u && u.emailVerified) { toast('Email verified ✅'); location.reload(); }
+      else { busy('vbtn', false); toast('Not verified yet. Open the link in the email first.'); }
+    } catch (e) { busy('vbtn', false); err(e); }
+  },
+  async resendVerify() {
+    busy('vres', true);
+    try { await sendEmailVerification(S.user); toast('Verification email sent again'); } catch (e) { err(e); }
+    setTimeout(() => busy('vres', false), 30000);
+  },
+  async transferOwner(gid, id) {
+    const g = S.groups.find(x => x.id === gid);
+    if (!g || g.admin !== me()) return toast('Only the group owner can do this');
+    if (!g.members.includes(id)) return toast('Not a member');
+    if (!confirm(`Hand over ownership of "${g.name}" to ${uname(id)}?\nYou will stay in the group as an admin.`)) return;
+    try {
+      const admins = [...new Set([...(g.admins || []).filter(x => x !== id), me()])];
+      await updateDoc(doc(db, 'groups', gid), { admin: id, admins });
+      await notify(id, `${S.me.name} made you the owner of "${g.name}"`, { groupId: gid });
+      toast('Ownership handed over'); done();
+    } catch (e) { err(e); }
+  },
+  authView(v) { S.authView = v; render(); },
+  togglePw(id, b) { const i = $('#' + id); if (!i) return; i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? 'Show' : 'Hide'; },
+  setOpen(v) { S.setOpen = v; },
+  delToggle(v) { S.delOpen = v; S.setOpen = true; done(); },
+  gsort(v) { localStorage.setItem('ts_gsort', v); done(); },
+  gfavOnly(v) { S.gfav = v; done(); },
+  gmenu(gid) {
+    const g = S.groups.find(x => x.id === gid); if (!g) return;
+    const isPin = pinned().includes(gid), isFav = favs().includes(gid);
+    sheet(g.name, [
+      { label: isPin ? '📌 Unpin from top' : '📌 Pin to top', run: () => App.prefToggle('pinnedGroups', gid, !isPin) },
+      { label: isFav ? '☆ Remove from favourites' : '★ Add to favourites', run: () => App.prefToggle('favGroups', gid, !isFav) },
+      { label: '👥 Open group', run: () => go('group/' + gid) }]);
+  },
+  async prefToggle(key, gid, on) {
+    try { await updateDoc(doc(db, 'users', me()), { [key]: on ? arrayUnion(gid) : arrayRemove(gid) }); toast(key === 'pinnedGroups' ? (on ? 'Pinned' : 'Unpinned') : (on ? 'Added to favourites' : 'Removed from favourites')); }
+    catch (e) { err(e); }
+  },
+  rafilter(k, v) { S.raf[k] = v; done(); },
+  async exportAnn() {
+    const f = S.raf, fromMs = f.from ? new Date(f.from + 'T00:00:00').getTime() : 0, toMs = f.to ? new Date(f.to + 'T23:59:59').getTime() : Infinity;
+    const st = a => a.cancelled ? 'Cancelled' : annActive(a) ? 'Active' : 'Expired';
+    const l = S.announcements.filter(a => (!a.cancelled || isAdmin(S.groups.find(g => g.id === a.groupId))) && (!f.scope || a.groupId === f.scope) && (!f.status || st(a).toLowerCase() === f.status) && (a.at || 0) >= fromMs && (a.at || 0) <= toMs);
+    if (!l.length) return toast('Nothing to export');
+    try {
+      toast('Preparing Excel…'); await loadExportLibs();
+      const X = window.XLSX, ws = X.utils.json_to_sheet(l.map((a, i) => ({ 'S.No': i + 1, 'Title': a.title, 'Description': a.body, 'Group': a.groupName, 'Posted by': uname(a.by),
+        'Published': fmt(a.at), 'Visible till': annExp(a) ? fmtD(annExp(a)) : 'Until cancelled', 'Status': st(a), 'Last edited': a.editedAt ? fmt(a.editedAt) : '-' })));
+      ws['!cols'] = [6, 34, 50, 22, 20, 20, 16, 11, 20].map(w => ({ wch: w }));
+      const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, ws, 'Announcements');
+      await saveBlob(new Blob([X.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `TaskSetu_Announcements_${todayStr()}.xlsx`);
+    } catch (e) { err(e); }
+  },
+  async backup(type) {
+    if (type === 'xlsx') return doExport('xlsx', sortTasks(S.tasks), 'Full backup');
+    const strip = t => ({ ...t, history: (t.history || []).map(h => ({ ...h, files: (h.files || []).map(f => ({ name: f.name })) })) });
+    const data = {
+      app: 'TaskSetu', version: APP_VERSION, exportedAt: new Date().toISOString(), exportedBy: { name: S.me.name, email: S.user.email },
+      profile: (({ photo, ...rest }) => rest)(S.me),
+      groups: S.groups.map(g => ({ id: g.id, name: g.name, role: g.admin === me() ? 'owner' : isCoAdmin(g, me()) ? 'admin' : 'member', members: g.members.map(m => ({ id: m, name: uname(m) })), createdAt: g.createdAt })),
+      tasks: S.tasks.map(t => ({ ...strip(t), assignedByName: uname(t.by), assignedToName: uname(t.to) })),
+      announcements: S.announcements, notifications: S.notes,
+      note: 'Attachment contents are not included; only file names. Open TaskSetu to download attachments.'
+    };
+    await saveBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `TaskSetu_Backup_${todayStr()}.json`);
+    toast('Backup downloaded');
+  },
+  async deleteAccount() {
+    const pw = $('#delpw').value, conf = $('#delconf').value.trim();
+    if (conf !== 'DELETE') return toast('Type DELETE in capital letters to confirm');
+    if (!pw) return toast('Enter your password');
+    busy('delbtn', true);
+    const uid = me(), step = m => { const b = $('#delbtn'); if (b) b.textContent = m; };
+    try {
+      step('Checking password…');
+      await reauthenticateWithCredential(S.user, EmailAuthProvider.credential(S.user.email, pw));
+      const failed = [];
+      const safe = async (f, what = 'item') => { try { await f(); } catch (e) { failed.push(what); console.warn('skip', what, e.code || e.message); } };
+      // 1. tasks I created that may be deleted (not completed, or self tasks) + their attachments
+      step('Removing tasks…');
+      const mine = S.tasks.filter(t => t.by === uid && (t.status !== 'Completed' || t.to === uid));
+      const ownFiles = await getDocs(query(collection(db, 'files'), where('owner', '==', uid))).catch(() => null);
+      const delTaskIds = new Set(mine.map(t => t.id));
+      if (ownFiles) for (const f of ownFiles.docs) if (delTaskIds.has(f.data().taskId)) await safe(() => deleteDoc(f.ref), 'attachment');
+      for (const t of mine) await safe(() => deleteDoc(doc(db, 'tasks', t.id)), 'task');
+      // 2. announcements I posted
+      step('Removing announcements…');
+      for (const a of S.announcements.filter(a => a.by === uid)) await safe(() => deleteDoc(doc(db, 'announcements', a.id)), 'announcement');
+      // 3. groups: delete owned, leave others
+      step('Updating groups…');
+      for (const g of S.groups) {
+        if (g.admin === uid) await safe(() => deleteDoc(doc(db, 'groups', g.id)), 'group');
+        else await safe(() => updateDoc(doc(db, 'groups', g.id), { members: arrayRemove(uid), ...(isCoAdmin(g, uid) ? { admins: arrayRemove(uid) } : {}) }), 'group membership');
+      }
+      // 4. notifications to me and from me
+      step('Removing notifications…');
+      for (const n of S.notes) await safe(() => deleteDoc(doc(db, 'notifications', n.id)), 'notification');
+      const sent = await getDocs(query(collection(db, 'notifications'), where('from', '==', uid))).catch(() => null);
+      if (sent) for (const n of sent.docs) await safe(() => deleteDoc(n.ref), 'notification');
+      // 5. push tokens, profile
+      step('Removing profile…');
+      const toks = await getDocs(collection(db, 'users', uid, 'tokens')).catch(() => null);
+      if (toks) for (const t of toks.docs) await safe(() => deleteDoc(t.ref), 'device token');
+      if (failed.length) {
+        busy('delbtn', false); const b = $('#delbtn'); if (b) b.textContent = 'Delete forever';
+        return alert(`Account NOT deleted – ${failed.length} item(s) could not be removed (${[...new Set(failed)].join(', ')}).\nCheck your internet and try again. If it repeats, contact the app admin.`);
+      }
+      S.unsub.forEach(f => f()); S.unsub = [];
+      await deleteDoc(doc(db, 'users', uid));
+      // 6. login
+      step('Removing login…');
+      await deleteUser(S.user);
+        localStorage.clear(); navigator.clearAppBadge?.().catch(() => { });
+        alert('Your TaskSetu account has been deleted.');
+        await wipeLocal();
+    } catch (e) { busy('delbtn', false); const b = $('#delbtn'); if (b) b.textContent = 'Delete forever'; err(e); }
+  },
   photo(type, id) {
     const src = type === 'g' ? gpic(S.groups.find(x => x.id === id)?.photo) : pic(S.users[id]?.photo);
     openPhoto(src);
@@ -782,7 +1064,7 @@ window.App = {
         await Promise.all(g.members.filter(id => id !== me()).map(id => notify(id, `📢 ${g.name}: ${title}`, { groupId: gid, annId: ref.id, kind: 'announce' })));
         toast('Announcement published');
       }
-      history.back();
+      if (history.length > 1) history.back(); else go('group/' + gid);
     } catch (e) { busy('an-save', false); err(e); }
   },
   async cancelAnn(id) {
@@ -797,7 +1079,7 @@ window.App = {
     if (t.remindedAt && Date.now() - t.remindedAt < REMIND_GAP)
       return toast(`Already reminded ${ago(t.remindedAt)}. Next reminder possible after ${new Date(t.remindedAt + REMIND_GAP).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`);
     try {
-      await updateDoc(doc(db, 'tasks', id), { remindedAt: Date.now() });
+      await updateDoc(doc(db, 'tasks', id), { remindedAt: serverTimestamp() });
       await notify(t.to, `⏰ Reminder from ${S.me.name}: "${t.title}"${t.target ? ' – target ' + fmtD(t.target) : ''}${isOverdue(t) ? ' (overdue)' : ''}`, { taskId: id, kind: 'remind' });
       toast('🔔 Reminder sent to ' + uname(t.to));
     } catch (e) { err(e); }
@@ -832,7 +1114,7 @@ window.App = {
       if (!tels.length) return App.suggest(name);
       renderSugg([], name, true);
       const found = new Map();
-      for (const t of tels) (await getDocs(query(collection(db, 'users'), where('phone', '==', t)))).docs.forEach(x => found.set(x.id, { id: x.id, ...x.data() }));
+      for (const t of tels) (await getDocs(query(collection(db, 'users'), where('phone', '==', t), limit(5)))).docs.forEach(x => { const u = clean('users', x.id, x.data()); if (u) found.set(x.id, u); });
       found.forEach(u => S.users[u.id] = u);
       renderSugg([...found.values()].filter(u => u.id !== me()), '', false, found.size ? '' : tels[0]);
     } catch (e) { if (e.name !== 'AbortError') toast('Could not open contacts'); }
@@ -850,28 +1132,30 @@ window.App = {
   async signup() {
     const e = $('#em').value.trim().toLowerCase(), p = $('#pw').value, p2 = $('#pw2').value;
     if (!validEmail(e)) return toast('Enter a valid email');
-    const dom = appSettings.allowedEmailDomains || [];
+    const dom = (appSettings.allowedEmailDomains && appSettings.allowedEmailDomains.length) ? appSettings.allowedEmailDomains : ALLOWED_DOMAINS;
     if (dom.length && !dom.some(d => e.endsWith('@' + d.toLowerCase()))) return toast('Only official emails allowed: ' + dom.join(', '));
-    if (p.length < 6) return toast('Password must be at least 6 characters');
+    if (p.length < 8) return toast('Password must be at least 8 characters');
     if (p !== p2) return toast('Passwords do not match');
     busy('sbtn', true);
-    try { await createUserWithEmailAndPassword(auth, e, p); toast('Account created'); } catch (x) { busy('sbtn', false); err(x); }
+    try { await createUserWithEmailAndPassword(auth, e, p); toast('Account created – check your email to verify'); } catch (x) { busy('sbtn', false); err(x); }
   },
   async reset() {
     const e = $('#em').value.trim(); if (!validEmail(e)) return toast('Enter your registered email');
     try { await sendPasswordResetEmail(auth, e); toast('Reset link sent. Check Inbox / Junk.'); S.authView = 'login'; render(); } catch (x) { err(x); }
   },
   async changePw() {
-    const o = $('#op').value, n = $('#np').value; if (n.length < 6) return toast('New password: minimum 6 characters');
+    const o = $('#op').value, n = $('#np').value; if (n.length < 8) return toast('New password: minimum 8 characters');
     try { await reauthenticateWithCredential(S.user, EmailAuthProvider.credential(S.user.email, o)); await updatePassword(S.user, n); toast('Password updated'); done(); } catch (x) { err(x); }
   },
   async install() { if (!S.deferredPrompt) return; S.deferredPrompt.prompt(); await S.deferredPrompt.userChoice; S.deferredPrompt = null; render(); },
   enablePush() { setupPush(true); },
-  async logout() {
-    if (!confirm('Logout from TaskSetu?')) return;
+  async logout(skipAsk) {
+    if (!skipAsk && !confirm('Logout from TaskSetu?')) return;
     const t = localStorage.getItem('ts_token');
     if (t) { try { await deleteDoc(doc(db, 'users', me(), 'tokens', t)); } catch (e) { } localStorage.removeItem('ts_token'); }
-    S.pushOn = false; await signOut(auth); location.hash = '';
+    S.pushOn = false; S.unsub.forEach(f => f()); S.unsub = [];
+      await signOut(auth); navigator.clearAppBadge?.().catch(() => { });
+      await wipeLocal();
   },
   copy(t) { navigator.clipboard?.writeText(t).then(() => toast('Copied: ' + t)).catch(() => prompt('Copy this:', t)); },
   async previewPic(inp, imgId) {
@@ -939,10 +1223,10 @@ window.App = {
   },
   async removeMember(gid, m) {
     if (!confirm('Remove ' + uname(m) + ' from group?')) return;
-    try { const g = S.groups.find(x => x.id === gid); await updateDoc(doc(db, 'groups', gid), { members: arrayRemove(m), ...(isCoAdmin(g, m) ? { admins: arrayRemove(m) } : {}) }); toast('Removed'); } catch (e) { err(e); }
+    try { const g = S.groups.find(x => x.id === gid); await updateDoc(doc(db, 'groups', gid), { members: arrayRemove(m), ...(isCoAdmin(g, m) ? { admins: arrayRemove(m) } : {}) }); toast(uname(m) + ' removed'); if (route()[0] === 'member') { if (history.length > 1) history.back(); else go('group/' + gid); } } catch (e) { err(e); }
   },
   async join() {
-    const id = $('#jg').value.trim().toUpperCase(); if (!id) return toast('Enter Group ID');
+    const id = $('#jg').value.trim().toUpperCase(); if (!/^G[A-Z2-9]{6}$/.test(id)) return toast('Enter a valid Group ID (e.g. G7KM2QP)');
     try {
       const d = await getDoc(doc(db, 'groups', id)); if (!d.exists()) return toast('Invalid Group ID');
       const g = d.data();
@@ -979,6 +1263,7 @@ window.App = {
     if (!self && !rem && !fl.length) return toast('Add completion details or a file');
     busy('sb', true);
     try {
+      if (fl.length > 5) { busy('sb', false); return toast('Maximum 5 files per submission'); }
       const files = [];
       for (const f of fl) {
         const d = await fileToData(f);
@@ -987,7 +1272,7 @@ window.App = {
       }
       const now = Date.now();
       const upd = self ? { status: 'Completed', completedAt: now } : { status: 'Submitted', submittedAt: now };
-      await updateDoc(doc(db, 'tasks', id), { ...upd, updatedAt: now, history: [...(t.history || []), { by: me(), at: now, msg: (self ? 'Marked completed. ' : 'Submitted as completed. ') + rem, files }] });
+      await updateDoc(doc(db, 'tasks', id), { ...upd, updatedAt: now, history: arrayUnion({ by: me(), at: now, msg: ((self ? 'Marked completed. ' : 'Submitted as completed. ') + rem).slice(0, 2000), files }) });
       if (!self) await notify(t.by, `${S.me.name} submitted "${t.title}" for your review`, { taskId: id });
       toast(self ? 'Task completed' : 'Submitted for review'); done();
     } catch (e) { busy('sb', false); err(e); }
@@ -1002,7 +1287,7 @@ window.App = {
       if (ok) upd.completedAt = now;
       if (!ok && nt && nt !== t.target) upd.target = nt;
       const msg = ok ? '✔ Done – accepted. ' + rv : '↺ Sent back for re-do. ' + rv + (upd.target ? `\nNew target date: ${fmtD(upd.target)}` : '');
-      await updateDoc(doc(db, 'tasks', id), { ...upd, history: [...(t.history || []), { by: me(), at: now, msg, files: [] }] });
+      await updateDoc(doc(db, 'tasks', id), { ...upd, history: arrayUnion({ by: me(), at: now, msg: msg.slice(0, 2000), files: [] }) });
       await notify(t.to, ok ? `✅ "${t.title}" accepted by ${S.me.name}` : `↺ "${t.title}" sent back for re-do by ${S.me.name}${upd.target ? ' (new target ' + fmtD(upd.target) + ')' : ''}`, { taskId: id });
       S.reviewMode = null; toast(ok ? 'Marked as Done' : 'Sent back for re-do'); done();
     } catch (e) { busy('rvb', false); err(e); }
@@ -1014,9 +1299,15 @@ window.App = {
   async dl(fid) {
     try {
       toast('Opening file…');
-      const d = await getDoc(doc(db, 'files', fid)); if (!d.exists()) return toast('File not found');
-      const f = d.data(), blob = await (await fetch(f.data)).blob();
-      await saveBlob(new Blob([blob], { type: f.type }), f.name);
+      const d = await getDoc(doc(db, 'files', sid(fid))); if (!d.exists()) return toast('File not found');
+      const f = d.data();
+      const m = typeof f.data === 'string' && f.data.match(/^data:([A-Za-z0-9.+\/_-]+);base64,/);
+      if (!m) return toast('Invalid or unsafe file');
+      const mime = MIME_EXT[m[1]] ? m[1] : 'application/octet-stream';
+      const ext = MIME_EXT[mime] || 'bin';
+      const base = String(f.name || 'attachment').replace(/\.[^.]*$/, '').replace(/[^\w.\- ]+/g, '_').slice(0, 80) || 'attachment';
+      const blob = await (await fetch(f.data)).blob();
+      await saveBlob(new Blob([blob], { type: mime }), base + '.' + ext);
     } catch (e) { err(e); }
   },
   async clearNotes() {
